@@ -1,14 +1,14 @@
 package com.example.shieldhelper.client;
 
 import com.example.shieldhelper.config.ShieldHelperConfig;
-import com.mojang.blaze3d.platform.InputConstants;
 import net.fabricmc.api.EnvType;
 import net.fabricmc.api.Environment;
 import net.minecraft.client.input.KeyEvent;
-import net.minecraft.client.gui.GuiGraphics;
+import net.minecraft.client.gui.GuiGraphicsExtractor;
 import net.minecraft.client.gui.components.AbstractSliderButton;
 import net.minecraft.client.gui.components.Button;
 import net.minecraft.client.gui.screens.Screen;
+import net.minecraft.client.gui.screens.options.controls.ControlsScreen;
 import net.minecraft.network.chat.Component;
 
 import java.util.Locale;
@@ -26,14 +26,11 @@ public final class ShieldHelperConfigScreen extends Screen {
     // the Done/Reset row all fit above the 240px minimum GUI-scaled height without overlapping.
     private static final int CONTROL_HEIGHT = 18;
     private static final int CONTROL_SPACING = 18;
-    private static final int DELAY_MAX_MILLIS = 250;
-    private static final int DELAY_STEP_MILLIS = 5;
 
     private final Screen parent;
     private final ShieldHelperConfig config;
 
     private int page = PAGE_GENERAL;
-    private boolean waitingForToggleKey;
 
     private Button generalPageButton;
     private Button controlsPageButton;
@@ -57,6 +54,8 @@ public final class ShieldHelperConfigScreen extends Screen {
     private Button triggerCooldownButton;
     private Button blatantModeButton;
     private Button missPercentageButton;
+    private DelaySliderButton stunningMinDelaySlider;
+    private DelaySliderButton stunningMaxDelaySlider;
 
     public ShieldHelperConfigScreen(Screen parent) {
         super(Component.translatable("shield-helper.config.title"));
@@ -71,6 +70,7 @@ public final class ShieldHelperConfigScreen extends Screen {
 
     private void buildWidgets() {
         clearWidgets();
+        clearWidgetReferences();
 
         int x = (this.width - CONTROL_WIDTH) / 2;
         int tabY = 40;
@@ -78,19 +78,16 @@ public final class ShieldHelperConfigScreen extends Screen {
 
         generalPageButton = addRenderableWidget(Button.builder(generalPageText(), button -> {
             page = PAGE_GENERAL;
-            waitingForToggleKey = false;
             buildWidgets();
         }).bounds(x, tabY, tabWidth, CONTROL_HEIGHT).build());
 
         controlsPageButton = addRenderableWidget(Button.builder(controlsPageText(), button -> {
             page = PAGE_CONTROLS;
-            waitingForToggleKey = false;
             buildWidgets();
         }).bounds(x + tabWidth + 6, tabY, tabWidth, CONTROL_HEIGHT).build());
 
         delaysPageButton = addRenderableWidget(Button.builder(delaysPageText(), button -> {
             page = PAGE_DELAYS;
-            waitingForToggleKey = false;
             buildWidgets();
         }).bounds(x + (tabWidth + 6) * 2, tabY, tabWidth, CONTROL_HEIGHT).build());
 
@@ -112,6 +109,31 @@ public final class ShieldHelperConfigScreen extends Screen {
             ShieldHelperConfig.save();
             buildWidgets();
         }).bounds(x + CONTROL_WIDTH / 2 + 2, bottomY, CONTROL_WIDTH / 2 - 2, CONTROL_HEIGHT).build());
+    }
+
+    private void clearWidgetReferences() {
+        generalPageButton = null;
+        controlsPageButton = null;
+        delaysPageButton = null;
+        enabledButton = null;
+        hotkeyToggleButton = null;
+        statusNotificationsButton = null;
+        toggleKeyButton = null;
+        disableDistanceMinusButton = null;
+        disableDistanceValueButton = null;
+        disableDistancePlusButton = null;
+        safetyStatusButton = null;
+        trustedServerButton = null;
+        switchBackButton = null;
+        stunningButton = null;
+        stunWebButton = null;
+        cooldownRequirementButton = null;
+        attackStrengthButton = null;
+        triggerCooldownButton = null;
+        blatantModeButton = null;
+        missPercentageButton = null;
+        stunningMinDelaySlider = null;
+        stunningMaxDelaySlider = null;
     }
 
     private void addGeneralControls(int x, int y) {
@@ -203,8 +225,10 @@ public final class ShieldHelperConfigScreen extends Screen {
         offset++;
 
         toggleKeyButton = addRenderableWidget(Button.builder(toggleKeyText(), button -> {
-            waitingForToggleKey = true;
-            updateButtonLabels();
+            if (this.minecraft != null) {
+                ShieldHelperConfig.save();
+                this.minecraft.setScreen(new ControlsScreen(this, this.minecraft.options));
+            }
         }).bounds(x, y + CONTROL_SPACING * offset, CONTROL_WIDTH, CONTROL_HEIGHT).build());
         offset++;
 
@@ -249,19 +273,25 @@ public final class ShieldHelperConfigScreen extends Screen {
         addRenderableWidget(new DelaySliderButton(x, y + CONTROL_SPACING, "shield-helper.config.first_attack_delay",
                 () -> config.firstAttackDelayMillis, value -> config.firstAttackDelayMillis = value));
 
-        addRenderableWidget(new DelaySliderButton(x, y + CONTROL_SPACING * 2, "shield-helper.config.stunning_min_delay",
+        stunningMinDelaySlider = addRenderableWidget(new DelaySliderButton(x, y + CONTROL_SPACING * 2, "shield-helper.config.stunning_min_delay",
                 () -> config.stunningMinDelayMillis, value -> {
             config.stunningMinDelayMillis = value;
             if (config.stunningMaxDelayMillis < value) {
                 config.stunningMaxDelayMillis = value;
+                if (stunningMaxDelaySlider != null) {
+                    stunningMaxDelaySlider.syncFromGetter();
+                }
             }
         }));
 
-        addRenderableWidget(new DelaySliderButton(x, y + CONTROL_SPACING * 3, "shield-helper.config.stunning_max_delay",
+        stunningMaxDelaySlider = addRenderableWidget(new DelaySliderButton(x, y + CONTROL_SPACING * 3, "shield-helper.config.stunning_max_delay",
                 () -> config.stunningMaxDelayMillis, value -> {
             config.stunningMaxDelayMillis = value;
             if (config.stunningMinDelayMillis > value) {
                 config.stunningMinDelayMillis = value;
+                if (stunningMinDelaySlider != null) {
+                    stunningMinDelaySlider.syncFromGetter();
+                }
             }
         }));
 
@@ -363,11 +393,8 @@ public final class ShieldHelperConfigScreen extends Screen {
     }
 
     private Component toggleKeyText() {
-        if (waitingForToggleKey) {
-            return Component.translatable("shield-helper.config.toggle_key.waiting");
-        }
-
-        return Component.translatable("shield-helper.config.toggle_key", InputConstants.getKey(config.toggleKeyName).getDisplayName());
+        return Component.translatable("shield-helper.config.toggle_key",
+                ShieldHelperRuntime.toggleKeyDisplayName());
     }
 
     private Component disableDistanceText() {
@@ -443,36 +470,20 @@ public final class ShieldHelperConfigScreen extends Screen {
     }
 
     @Override
-    public boolean keyPressed(KeyEvent event) {
-        if (waitingForToggleKey) {
-            int keyCode = event.key();
-            if (keyCode == InputConstants.KEY_ESCAPE) {
-                waitingForToggleKey = false;
-            } else {
-                config.toggleKeyCode = keyCode;
-                config.toggleKeyName = InputConstants.getKey(event).getName();
-                ShieldHelperConfig.save();
-                waitingForToggleKey = false;
-            }
-
-            updateButtonLabels();
-            return true;
-        }
-
-        return super.keyPressed(event);
-    }
-
-    @Override
     public void onClose() {
+        ShieldHelperConfig.save();
         if (this.minecraft != null) {
             this.minecraft.setScreen(parent);
         }
     }
 
     @Override
-    public void render(GuiGraphics graphics, int mouseX, int mouseY, float partialTick) {
-        super.render(graphics, mouseX, mouseY, partialTick);
-        graphics.drawCenteredString(this.font, this.title, this.width / 2, 20, 0xFFFFFF);
+    public void extractRenderState(GuiGraphicsExtractor extractor, int mouseX, int mouseY, float partialTick) {
+        // 26.1 replaced the immediate-mode GuiGraphics render pass with a render-state extractor.
+        // The screen background is drawn by extractRenderStateWithTooltipAndSubtitles, so this only
+        // needs to add the title on top of the widgets that super extracts.
+        super.extractRenderState(extractor, mouseX, mouseY, partialTick);
+        extractor.centeredText(this.font, this.title, this.width / 2, 20, 0xFFFFFF);
     }
 
     private static final class DelaySliderButton extends AbstractSliderButton {
@@ -496,14 +507,35 @@ public final class ShieldHelperConfigScreen extends Screen {
         @Override
         protected void applyValue() {
             setter.accept(sliderToValue(this.value));
-            ShieldHelperConfig.save();
+            ShieldHelperConfig.get().normalize();
+            syncFromGetter();
+        }
+
+        @Override
+        public boolean keyPressed(KeyEvent event) {
+            if (this.canChangeValue && (event.isLeft() || event.isRight())) {
+                int direction = event.isLeft() ? -1 : 1;
+                int nextValue = Math.max(0, Math.min(ShieldHelperConfig.MAX_DELAY_MILLIS,
+                        getter.getAsInt() + direction * ShieldHelperConfig.DELAY_STEP_MILLIS));
+                setter.accept(nextValue);
+                ShieldHelperConfig.get().normalize();
+                syncFromGetter();
+                return true;
+            }
+
+            return super.keyPressed(event);
+        }
+
+        private void syncFromGetter() {
             this.value = valueToSlider(getter.getAsInt());
             updateMessage();
         }
 
         private static int sliderToValue(double value) {
-            int valueMillis = (int) Math.round(value * DELAY_MAX_MILLIS);
-            return (valueMillis / DELAY_STEP_MILLIS) * DELAY_STEP_MILLIS;
+            int steps = (int) Math.round(value * ShieldHelperConfig.MAX_DELAY_MILLIS
+                    / ShieldHelperConfig.DELAY_STEP_MILLIS);
+            return Math.min(ShieldHelperConfig.MAX_DELAY_MILLIS,
+                    steps * ShieldHelperConfig.DELAY_STEP_MILLIS);
         }
 
         private static double valueToSlider(int valueMillis) {
@@ -511,7 +543,8 @@ public final class ShieldHelperConfigScreen extends Screen {
                 return 0.0D;
             }
 
-            return Math.min(valueMillis, DELAY_MAX_MILLIS) / (double) DELAY_MAX_MILLIS;
+            return Math.min(valueMillis, ShieldHelperConfig.MAX_DELAY_MILLIS)
+                    / (double) ShieldHelperConfig.MAX_DELAY_MILLIS;
         }
     }
 }

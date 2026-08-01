@@ -3,11 +3,13 @@ package com.example.shieldhelper.config;
 import com.example.shieldhelper.ShieldHelperMod;
 import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
+import com.mojang.blaze3d.platform.InputConstants;
 import net.fabricmc.loader.api.FabricLoader;
+import org.lwjgl.glfw.GLFW;
 
 import java.io.IOException;
 import java.io.Reader;
-import java.io.Writer;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -22,7 +24,11 @@ public final class ShieldHelperConfig {
     public static final double MIN_DISABLE_DISTANCE_BLOCKS = 2.0D;
     public static final double MAX_DISABLE_DISTANCE_BLOCKS = 4.0D;
     public static final double DEFAULT_DISABLE_DISTANCE_BLOCKS = 3.0D;
-    private static final int CURRENT_CONFIG_VERSION = 23;
+    public static final int MAX_DELAY_MILLIS = 250;
+    public static final int DELAY_STEP_MILLIS = 5;
+    public static final int MIN_LEGIT_STEP_DELAY_MILLIS = 50;
+    private static final int CURRENT_CONFIG_VERSION = 24;
+    private static final int DEFAULT_FIRST_ATTACK_DELAY_MILLIS = MIN_LEGIT_STEP_DELAY_MILLIS;
     private static final int DEFAULT_STUN_WEB_DELAY_MILLIS = 100;
     private static final int DEFAULT_SWITCH_BACK_DELAY_MILLIS = 50;
     private static final Gson GSON = new GsonBuilder().setPrettyPrinting().create();
@@ -45,7 +51,7 @@ public final class ShieldHelperConfig {
     public int attackCooldownTicks = 8;
     public double disableDistanceBlocks = DEFAULT_DISABLE_DISTANCE_BLOCKS;
     public int swapDelayMillis = 0;
-    public int firstAttackDelayMillis = 0;
+    public int firstAttackDelayMillis = DEFAULT_FIRST_ATTACK_DELAY_MILLIS;
     public int stunningMinDelayMillis = 50;
     public int stunningMaxDelayMillis = 50;
     public int stunWebDelayMillis = DEFAULT_STUN_WEB_DELAY_MILLIS;
@@ -66,18 +72,21 @@ public final class ShieldHelperConfig {
 
     public static void load() {
         Path configPath = configPath();
+        ShieldHelperConfig loadedConfig = null;
         if (Files.exists(configPath)) {
-            try (Reader reader = Files.newBufferedReader(configPath)) {
-                instance = GSON.fromJson(reader, ShieldHelperConfig.class);
+            try (Reader reader = Files.newBufferedReader(configPath, StandardCharsets.UTF_8)) {
+                loadedConfig = GSON.fromJson(reader, ShieldHelperConfig.class);
             } catch (IOException | RuntimeException exception) {
                 ShieldHelperMod.LOGGER.warn("Failed to load Shield Helper config. Using defaults.", exception);
+                preserveBrokenConfig(configPath);
             }
         }
 
-        if (instance == null) {
-            instance = new ShieldHelperConfig();
+        if (loadedConfig == null) {
+            loadedConfig = new ShieldHelperConfig();
         }
 
+        instance = loadedConfig;
         instance.migrate();
         instance.clamp();
         save();
@@ -92,11 +101,7 @@ public final class ShieldHelperConfig {
         config.clamp();
 
         try {
-            Path configPath = configPath();
-            Files.createDirectories(configPath.getParent());
-            try (Writer writer = Files.newBufferedWriter(configPath)) {
-                GSON.toJson(config, writer);
-            }
+            AtomicFileWriter.writeUtf8(configPath(), GSON.toJson(config));
         } catch (IOException exception) {
             ShieldHelperMod.LOGGER.warn("Failed to save Shield Helper config.", exception);
         }
@@ -119,13 +124,17 @@ public final class ShieldHelperConfig {
         attackCooldownTicks = 8;
         disableDistanceBlocks = DEFAULT_DISABLE_DISTANCE_BLOCKS;
         swapDelayMillis = 0;
-        firstAttackDelayMillis = 0;
+        firstAttackDelayMillis = DEFAULT_FIRST_ATTACK_DELAY_MILLIS;
         stunningMinDelayMillis = 50;
         stunningMaxDelayMillis = 50;
         stunWebDelayMillis = DEFAULT_STUN_WEB_DELAY_MILLIS;
         switchBackDelayMillis = DEFAULT_SWITCH_BACK_DELAY_MILLIS;
         blatantMode = false;
         missPercentage = 0;
+    }
+
+    public void normalize() {
+        clamp();
     }
 
     public void cycleBlatantMode() {
@@ -168,6 +177,16 @@ public final class ShieldHelperConfig {
 
         disableDistanceBlocks = distanceTenths / 10.0D;
         clamp();
+    }
+
+    public boolean setToggleKey(int keyCode) {
+        if (!isSupportedToggleKey(keyCode)) {
+            return false;
+        }
+
+        toggleKeyCode = keyCode;
+        toggleKeyName = InputConstants.Type.KEYSYM.getOrCreate(keyCode).getName();
+        return true;
     }
 
     public boolean isTrustedServer(String serverAddress) {
@@ -214,6 +233,19 @@ public final class ShieldHelperConfig {
 
     private static Path configPath() {
         return FabricLoader.getInstance().getConfigDir().resolve(ShieldHelperMod.MOD_ID + ".json");
+    }
+
+    private static void preserveBrokenConfig(Path configPath) {
+        if (!Files.exists(configPath)) {
+            return;
+        }
+
+        try {
+            Path brokenPath = AtomicFileWriter.preserveBroken(configPath);
+            ShieldHelperMod.LOGGER.warn("Preserved unreadable Shield Helper config as {}.", brokenPath);
+        } catch (IOException backupException) {
+            ShieldHelperMod.LOGGER.warn("Failed to preserve unreadable Shield Helper config.", backupException);
+        }
     }
 
     private void migrate() {
@@ -267,14 +299,13 @@ public final class ShieldHelperConfig {
         configVersion = CURRENT_CONFIG_VERSION;
     }
 
-    private void clamp() {
-        if (toggleKeyCode < 0) {
+    void clamp() {
+        if (!isSupportedToggleKey(toggleKeyCode)) {
             toggleKeyCode = DEFAULT_TOGGLE_KEY_CODE;
         }
-
-        if (toggleKeyName == null || toggleKeyName.isBlank()) {
-            toggleKeyName = DEFAULT_TOGGLE_KEY_NAME;
-        }
+        // Runtime polling uses the numeric key code, so make it the source of truth. This also
+        // repairs malformed names and old scancode/code pairs that displayed a different key.
+        toggleKeyName = InputConstants.Type.KEYSYM.getOrCreate(toggleKeyCode).getName();
 
         if (!SAFETY_TRUSTED_SERVERS.equals(serverSafetyMode)) {
             serverSafetyMode = SAFETY_TRUSTED_SERVERS;
@@ -320,6 +351,14 @@ public final class ShieldHelperConfig {
         stunWebDelayMillis = clampDelay(stunWebDelayMillis);
         switchBackDelayMillis = clampDelay(switchBackDelayMillis);
 
+        if (!blatantMode) {
+            firstAttackDelayMillis = Math.max(MIN_LEGIT_STEP_DELAY_MILLIS, firstAttackDelayMillis);
+            stunningMinDelayMillis = Math.max(MIN_LEGIT_STEP_DELAY_MILLIS, stunningMinDelayMillis);
+            stunningMaxDelayMillis = Math.max(MIN_LEGIT_STEP_DELAY_MILLIS, stunningMaxDelayMillis);
+            stunWebDelayMillis = Math.max(MIN_LEGIT_STEP_DELAY_MILLIS, stunWebDelayMillis);
+            switchBackDelayMillis = Math.max(MIN_LEGIT_STEP_DELAY_MILLIS, switchBackDelayMillis);
+        }
+
         if (stunningMaxDelayMillis < stunningMinDelayMillis) {
             stunningMaxDelayMillis = stunningMinDelayMillis;
         }
@@ -336,11 +375,25 @@ public final class ShieldHelperConfig {
     }
 
     private static int clampDelay(int delayMillis) {
-        if (delayMillis < 0) {
-            return 0;
-        }
+        int clampedDelay = Math.max(0, Math.min(delayMillis, MAX_DELAY_MILLIS));
+        return Math.min(MAX_DELAY_MILLIS,
+                ((clampedDelay + DELAY_STEP_MILLIS / 2) / DELAY_STEP_MILLIS) * DELAY_STEP_MILLIS);
+    }
 
-        return Math.min(delayMillis, 250);
+    private static boolean isSupportedToggleKey(int keyCode) {
+        return keyCode == GLFW.GLFW_KEY_SPACE
+                || keyCode == GLFW.GLFW_KEY_APOSTROPHE
+                || keyCode >= GLFW.GLFW_KEY_COMMA && keyCode <= GLFW.GLFW_KEY_9
+                || keyCode == GLFW.GLFW_KEY_SEMICOLON
+                || keyCode == GLFW.GLFW_KEY_EQUAL
+                || keyCode >= GLFW.GLFW_KEY_A && keyCode <= GLFW.GLFW_KEY_RIGHT_BRACKET
+                || keyCode == GLFW.GLFW_KEY_GRAVE_ACCENT
+                || keyCode >= GLFW.GLFW_KEY_WORLD_1 && keyCode <= GLFW.GLFW_KEY_WORLD_2
+                || keyCode >= GLFW.GLFW_KEY_ESCAPE && keyCode <= GLFW.GLFW_KEY_END
+                || keyCode >= GLFW.GLFW_KEY_CAPS_LOCK && keyCode <= GLFW.GLFW_KEY_PAUSE
+                || keyCode >= GLFW.GLFW_KEY_F1 && keyCode <= GLFW.GLFW_KEY_F25
+                || keyCode >= GLFW.GLFW_KEY_KP_0 && keyCode <= GLFW.GLFW_KEY_KP_EQUAL
+                || keyCode >= GLFW.GLFW_KEY_LEFT_SHIFT && keyCode <= GLFW.GLFW_KEY_MENU;
     }
 
     private static double roundToTenths(double value) {

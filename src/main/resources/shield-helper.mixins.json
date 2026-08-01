@@ -1,11 +1,12 @@
 {
   "required": true,
   "package": "com.example.shieldhelper.mixin",
-  "compatibilityLevel": "JAVA_21",
+  "compatibilityLevel": "JAVA_25",
   "mixins": [],
   "client": [
     "ClientPlayerInteractionManagerMixin",
     "LocalPlayerSilentRotationMixin",
+    "LocalPlayerVanillaWebInteractionMixin",
     "MultiPlayerGameModeSilentRotationMixin"
   ],
   "injectors": {

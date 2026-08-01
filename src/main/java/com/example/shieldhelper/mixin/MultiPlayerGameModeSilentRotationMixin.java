@@ -25,7 +25,7 @@ public abstract class MultiPlayerGameModeSilentRotationMixin {
         }
     }
 
-    @Inject(method = "useItemOn", at = @At("TAIL"))
+    @Inject(method = "useItemOn", at = @At("RETURN"))
     private void shieldhelper$useItemOnTail(LocalPlayer player, InteractionHand hand, BlockHitResult hitResult, CallbackInfoReturnable<InteractionResult> cir) {
         if (this.shieldhelper$useItemOnSnapshot != null) {
             this.shieldhelper$useItemOnSnapshot.restore(player);
