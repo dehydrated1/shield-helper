@@ -2,22 +2,28 @@ package com.example.shieldhelper.client;
 
 import com.example.shieldhelper.ShieldHelperMod;
 import com.example.shieldhelper.config.ShieldHelperConfig;
+import com.example.shieldhelper.mixin.ClientInputAccessor;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.multiplayer.MultiPlayerGameMode;
 import net.minecraft.client.player.LocalPlayer;
+import net.minecraft.core.BlockPos;
 import net.minecraft.tags.ItemTags;
 import net.minecraft.world.InteractionHand;
 import net.minecraft.world.InteractionResult;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.entity.player.Inventory;
+import net.minecraft.world.entity.player.Input;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
 import net.minecraft.world.item.MaceItem;
+import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.BlockHitResult;
-import net.minecraft.world.phys.EntityHitResult;
+import net.minecraft.world.phys.Vec3;
+import net.minecraft.world.phys.Vec2;
 
 import java.util.Objects;
 import java.util.concurrent.ThreadLocalRandom;
@@ -25,8 +31,14 @@ import java.util.concurrent.TimeUnit;
 
 public final class ShieldSequenceController {
     private static final int MAX_INLINE_TRANSITIONS = 8;
+    private static final int RELEASE_SETTLE_MOVEMENT_TICKS = 1;
+    private static final int WEB_USE_SETTLE_MOVEMENT_TICKS = 2;
     private static final int WEB_INPUT_TIMEOUT_MILLIS = 1_000;
-    private static final double VISIBLE_ROTATION_TOLERANCE_DEGREES = 0.25D;
+    private static final int ATTACK_INPUT_TIMEOUT_MILLIS = 1_000;
+    private static final int MINIMUM_SECOND_WEB_START_ATTEMPTS = 2;
+    private static final double WEB_ROTATION_TOLERANCE_DEGREES = 0.75D;
+    private static final float MAX_WEB_YAW_STEP_DEGREES = 30.0F;
+    private static final float MAX_WEB_PITCH_STEP_DEGREES = 20.0F;
 
     private static ShieldSequenceController activeController;
 
@@ -37,13 +49,57 @@ public final class ShieldSequenceController {
 
     private State state = State.IDLE;
     private long readyAtNanos;
+    private long movementTick;
+    private long readyAfterMovementTick;
     private boolean syntheticAttack;
+    private boolean attackAwaitingMovementReset;
+    private boolean firstAttackRunsInsideInterceptedClick;
+    private AttackStage attackStage;
+    private int attackSlot = Inventory.NOT_FOUND_INDEX;
+    private RotationMath.Rotation attackSentRotation;
+    private boolean attackRotationReady;
+    private Vec3 lastPublishedEyePosition;
+    private Input fastStunOriginalInput;
+    private Vec2 fastStunOriginalMoveVector;
+    private float lastKnownServerYaw;
+    private float lastKnownServerPitch;
+    private boolean serverRotationKnown;
+    private double lastPublishedYawStep = Double.NaN;
     private LocalPlayer sequencePlayer;
     private LivingEntity target;
     private int originalSlot = Inventory.NOT_FOUND_INDEX;
     private Item originalItem;
     private int restoreSlot = Inventory.NOT_FOUND_INDEX;
+    private int webSlot = Inventory.NOT_FOUND_INDEX;
     private WebPlacementPlanner.Plan webPlan;
+    private RotationMath.Rotation webSentRotation;
+    private WebPlacementPlanner.Plan lastSentWebPlan;
+    private double lastSentWebYawStep = Double.NaN;
+    private double preparedWebYawStep;
+    private boolean webRotationReady;
+    private boolean webReplanUsed;
+    private boolean webUseAwaitingMovementReset;
+    private boolean doubleWebRequested;
+    private boolean smartDoubleWebRequested;
+    private int minimumWebReserve;
+    private int webAttempt;
+    private int secondWebStartAttempts;
+    private boolean firstWebInteractionSent;
+    private int smartWebObservationMovements;
+    private int smartWebConsecutiveObservations;
+    private boolean latencyCompensationEnabled;
+    private LatencyCompensation.Profile latencyProfile = LatencyCompensation.profile(0, 0, 0);
+    private boolean webPacketSentThisAction;
+    private int webPacketSequenceThisAction = -1;
+    private int firstWebPredictionSequence = -1;
+    private boolean firstWebPredictionAcknowledged;
+    private boolean firstWebServerConfirmed;
+    private boolean inAfterMovementPacketPhase;
+    private BlockPos webTrackedTargetFeet;
+    private BlockPos firstWebAttemptPos;
+    private BlockPos recoveryExcludedWebPos;
+    private long webNotBeforeNanos;
+    private long webSlotReadyAfterMovementTick;
 
     public ShieldSequenceController(Minecraft minecraft, MultiPlayerGameMode gameMode,
                                     Runnable ensureHasSentCarriedItem) {
@@ -80,7 +136,7 @@ public final class ShieldSequenceController {
             return false;
         }
 
-        if (!config.blatantMode && config.missPercentage > 0
+        if (!usesSilentAim(config) && config.missPercentage > 0
                 && ThreadLocalRandom.current().nextInt(100) < config.missPercentage) {
             ShieldHelperRuntime.triggerCooldownTicks = Math.max(2, config.attackCooldownTicks);
             return false;
@@ -116,12 +172,111 @@ public final class ShieldSequenceController {
         controller.tick();
     }
 
+    public static void afterPlayerMovement(LocalPlayer player) {
+        ShieldSequenceController controller = activeController;
+        if (controller == null || controller.minecraft.player != player) {
+            VanillaWebInteraction.afterMovementPacket(player);
+            return;
+        }
+
+        controller.inAfterMovementPacketPhase = true;
+        try {
+            controller.captureServerRotation(player);
+            controller.attackAwaitingMovementReset = false;
+            if (controller.state == State.WAITING_TO_STUN) {
+                controller.armFastStunRotation();
+            }
+            if (controller.state == State.WAITING_TO_BEGIN_WEB_AFTER_MOVEMENT) {
+                controller.beginWebAfterStunMovement(player);
+            }
+            if (controller.state == State.WAITING_FOR_SECOND_WEB_AFTER_MOVEMENT) {
+                controller.beginSecondWebAfterMovement(player);
+            }
+            VanillaWebInteraction.afterMovementPacket(player);
+        } catch (RuntimeException exception) {
+            controller.abortSequence();
+            ShieldHelperMod.LOGGER.warn(
+                    "Shield Helper failed during the post-movement phase.",
+                    exception
+            );
+        } finally {
+            controller.inAfterMovementPacketPhase = false;
+        }
+    }
+
+    public static void prepareFastStunMovement(LocalPlayer player) {
+        ShieldSequenceController controller = activeController;
+        if (controller != null && controller.minecraft.player == player) {
+            controller.prepareFastStunMovementInternal(player);
+        }
+    }
+
+    public static void restoreFastStunMovement(LocalPlayer player) {
+        ShieldSequenceController controller = activeController;
+        if (controller != null && controller.minecraft.player == player) {
+            controller.restoreFastStunMovementInternal(player);
+        }
+    }
+
+    public static void beforePlayerMovementPacket(LocalPlayer player) {
+        ShieldSequenceController controller = activeController;
+        if (controller == null || controller.minecraft.player != player
+                || controller.state != State.WAITING_TO_STUN) {
+            return;
+        }
+        try {
+            long now = System.nanoTime();
+            if (controller.transitionIsReady(now)) {
+                controller.executeStunAttack(now);
+            }
+        } catch (RuntimeException exception) {
+            controller.abortSequence();
+            ShieldHelperMod.LOGGER.warn("Shield Helper fast stun click failed.", exception);
+        }
+    }
+
     public static void cancelActive() {
         ShieldSequenceController controller = activeController;
         activeController = null;
         if (controller != null) {
             controller.abortSequence();
         }
+    }
+
+    public static boolean blocksManualUse(Minecraft client) {
+        ShieldSequenceController controller = activeController;
+        return controller != null
+                && controller.minecraft == client
+                && controller.state != State.IDLE;
+    }
+
+    public static boolean blocksManualAttack(Minecraft client) {
+        return blocksManualUse(client);
+    }
+
+    public static void onOutboundUseItemOn(int sequence) {
+        ShieldSequenceController controller = activeController;
+        if (controller == null || controller.state != State.WAITING_FOR_WEB_INPUT
+                || controller.webPlan == null || !controller.webUseAwaitingMovementReset) {
+            return;
+        }
+        controller.webPacketSentThisAction = true;
+        controller.webPacketSequenceThisAction = sequence;
+    }
+
+    public static void onBlockChangedAck(int sequence) {
+        ShieldSequenceController controller = activeController;
+        if (controller == null || !controller.latencyCompensationEnabled
+                || controller.webAttempt != 2
+                || controller.state != State.WAITING_FOR_SECOND_WEB_AFTER_MOVEMENT
+                || !acknowledgesPrediction(sequence, controller.firstWebPredictionSequence)) {
+            return;
+        }
+        controller.firstWebPredictionAcknowledged = true;
+        controller.firstWebServerConfirmed = controller.minecraft.level != null
+                && controller.firstWebAttemptPos != null
+                && controller.minecraft.level.getBlockState(controller.firstWebAttemptPos)
+                .is(Blocks.COBWEB);
     }
 
     private void activate() {
@@ -133,6 +288,7 @@ public final class ShieldSequenceController {
     }
 
     private void tick() {
+        this.movementTick++;
         if (this.state == State.IDLE) {
             return;
         }
@@ -146,17 +302,52 @@ public final class ShieldSequenceController {
             }
 
             long now = System.nanoTime();
+            if (this.state == State.WAITING_TO_BEGIN_WEB_AFTER_MOVEMENT) {
+                // This handoff must happen later in the same LocalPlayer tick,
+                // after the stun attack's movement phase.
+                abortSequence();
+                return;
+            }
+            if (this.state == State.WAITING_FOR_SECOND_WEB_AFTER_MOVEMENT) {
+                if (now >= this.readyAtNanos
+                        || !canContinueForWeb(player, this.target, config)) {
+                    abortSequence();
+                }
+                // The first use has already been ordered before movement. Smart
+                // mode may keep this passive state for one newer target sample.
+                return;
+            }
+            if (this.state == State.WAITING_FOR_ATTACK_INPUT) {
+                if (now >= this.readyAtNanos
+                        || !canContinue(player, this.target, config)) {
+                    abortSequence();
+                }
+                return;
+            }
             if (this.state == State.WAITING_FOR_WEB_INPUT) {
                 if (now >= this.readyAtNanos) {
                     abortSequence();
+                    return;
+                }
+                if (!canContinueForWeb(player, this.target, config)) {
+                    abortSequence();
+                    return;
+                }
+                if (this.movementTick >= this.webSlotReadyAfterMovementTick
+                        && player.getInventory().getSelectedSlot() != this.webSlot) {
+                    if (!isCobwebInSlot(player, this.webSlot) || !selectSlot(player, this.webSlot)) {
+                        finishWebWithoutPlacement(config, now);
+                        return;
+                    }
+                    // Invalidate readiness so use cannot occur until the next
+                    // client tick boundary has published the selected slot.
+                    VanillaWebInteraction.invalidateReady(this);
                 }
                 return;
             }
 
             if (this.state != State.WAITING_TO_RESTORE) {
-                boolean requireShieldBlocking = this.state == State.WAITING_TO_SWAP
-                        || this.state == State.WAITING_TO_ATTACK;
-                if (!canContinue(player, this.target, requireShieldBlocking, config)) {
+                if (!canContinue(player, this.target, config)) {
                     abortSequence();
                     return;
                 }
@@ -176,15 +367,102 @@ public final class ShieldSequenceController {
         this.originalSlot = originalSlot;
         this.originalItem = originalItem;
         this.restoreSlot = Inventory.NOT_FOUND_INDEX;
+        this.webSlot = Inventory.NOT_FOUND_INDEX;
         this.webPlan = null;
-        transition(State.WAITING_TO_SWAP, delayMillis(config, config.swapDelayMillis), System.nanoTime());
-        advanceReady(System.nanoTime());
+        this.webSentRotation = null;
+        // Duplicate-placement protection is scoped to Web 1 -> Web 2 in this
+        // sequence. Carrying it into a later fight can reject that fight's first web.
+        this.lastSentWebPlan = null;
+        this.lastSentWebYawStep = Double.NaN;
+        this.preparedWebYawStep = 0.0D;
+        this.webRotationReady = false;
+        this.webReplanUsed = false;
+        this.webUseAwaitingMovementReset = false;
+        this.attackStage = null;
+        this.attackSlot = Inventory.NOT_FOUND_INDEX;
+        this.attackSentRotation = null;
+        this.attackRotationReady = false;
+        this.lastPublishedEyePosition = null;
+        this.fastStunOriginalInput = null;
+        this.fastStunOriginalMoveVector = null;
+        if (!this.serverRotationKnown) {
+            this.lastKnownServerYaw = player.getYRot();
+            this.lastKnownServerPitch = player.getXRot();
+            this.serverRotationKnown = true;
+        }
+        this.doubleWebRequested = config.stunWeb && config.isDoubleStunWebEnabled();
+        this.smartDoubleWebRequested = this.doubleWebRequested && config.isSmartDoubleWeb();
+        this.minimumWebReserve = config.minimumWebReserve;
+        this.webAttempt = 0;
+        this.secondWebStartAttempts = 0;
+        this.firstWebInteractionSent = false;
+        this.smartWebObservationMovements = 0;
+        this.smartWebConsecutiveObservations = 0;
+        this.latencyCompensationEnabled = config.isPingCompensationEnabled();
+        if (this.latencyCompensationEnabled) {
+            LatencyCompensation.Snapshot latency = LatencyCompensation.snapshot(this.minecraft);
+            int measuredPing = latency.available() ? latency.pingMillis() : 0;
+            int compensatedPing = config.compensationPingMillis(measuredPing);
+            int compensatedJitter = !config.isManualPingCompensation() && latency.available()
+                    ? latency.jitterMillis()
+                    : 0;
+            this.latencyProfile = LatencyCompensation.profile(
+                    compensatedPing,
+                    compensatedJitter,
+                    config.predictionLeadCapTicks
+            );
+        } else {
+            this.latencyProfile = LatencyCompensation.profile(0, 0, 0);
+        }
+        this.webPacketSentThisAction = false;
+        this.webPacketSequenceThisAction = -1;
+        this.firstWebPredictionSequence = -1;
+        this.firstWebPredictionAcknowledged = false;
+        this.firstWebServerConfirmed = false;
+        this.attackAwaitingMovementReset = false;
+        this.firstAttackRunsInsideInterceptedClick = false;
+        this.webTrackedTargetFeet = null;
+        this.firstWebAttemptPos = null;
+        this.recoveryExcludedWebPos = null;
+        this.webNotBeforeNanos = 0L;
+        this.webSlotReadyAfterMovementTick = 0L;
+        long now = System.nanoTime();
+        if (player.isUsingItem() || this.minecraft.options.keyUse.isDown()) {
+            // Let a movement packet close active right-click use before changing
+            // slots. Normal attacks skip this extra tick for a faster response.
+            transitionAfterMovement(State.WAITING_TO_RELEASE_USE, 0, now);
+        } else {
+            transition(
+                    State.WAITING_TO_SWAP,
+                    delayRange(config, config.swapMinDelayMillis, config.swapMaxDelayMillis),
+                    now
+            );
+            if (usesImmediateFirstAttack(config.blatantMode, config.superBlatantMode)) {
+                // The intercepted click runs before the player's movement send in the
+                // normal client loop. Let zero-delay aggressive modes dispatch the
+                // first hit here instead of losing it to a later strict aim check.
+                long inlineMovementTick = this.movementTick;
+                this.firstAttackRunsInsideInterceptedClick = true;
+                try {
+                    advanceReady(now);
+                } finally {
+                    this.firstAttackRunsInsideInterceptedClick = false;
+                }
+                this.readyAfterMovementTick = deferPastUpcomingMovement(
+                        inlineMovementTick,
+                        this.readyAfterMovementTick
+                );
+            }
+        }
     }
 
     private void advanceReady(long now) {
         int transitions = 0;
-        while (this.state != State.IDLE && this.state != State.WAITING_FOR_WEB_INPUT
-                && now >= this.readyAtNanos) {
+        while (this.state != State.IDLE && this.state != State.WAITING_FOR_ATTACK_INPUT
+                && this.state != State.WAITING_TO_STUN
+                && this.state != State.WAITING_FOR_WEB_INPUT
+                && this.state != State.WAITING_FOR_SECOND_WEB_AFTER_MOVEMENT
+                && transitionIsReady(now)) {
             if (++transitions > MAX_INLINE_TRANSITIONS) {
                 abortSequence();
                 ShieldHelperMod.LOGGER.warn("Shield Helper stopped a non-terminating sequence transition.");
@@ -192,12 +470,14 @@ public final class ShieldSequenceController {
             }
 
             switch (this.state) {
+                case WAITING_TO_RELEASE_USE -> executeReleaseUse(now);
                 case WAITING_TO_SWAP -> executeSwap(now);
                 case WAITING_TO_ATTACK -> executeFirstAttack(now);
                 case WAITING_TO_STUN -> executeStunAttack(now);
-                case WAITING_TO_WEB -> executeStunWeb(now);
                 case WAITING_TO_RESTORE -> executeRestore();
-                case IDLE, WAITING_FOR_WEB_INPUT -> {
+                case IDLE, WAITING_FOR_ATTACK_INPUT, WAITING_FOR_WEB_INPUT,
+                     WAITING_TO_BEGIN_WEB_AFTER_MOVEMENT,
+                     WAITING_FOR_SECOND_WEB_AFTER_MOVEMENT -> {
                     return;
                 }
             }
@@ -205,33 +485,76 @@ public final class ShieldSequenceController {
         }
     }
 
+    private void executeReleaseUse(long now) {
+        LocalPlayer player = this.minecraft.player;
+        if (player != null) {
+            // Minecraft can clear its local use flag before this deferred step
+            // while the server still considers the shield/item active.
+            this.gameMode.releaseUsingItem(player);
+            // The modern client tick-end packet closes this release tick even
+            // while stationary; do not manufacture a zero-distance position.
+        }
+
+        transitionAfterMovementTicks(
+                State.WAITING_TO_SWAP,
+                delayRange(
+                        ShieldHelperConfig.get(),
+                        ShieldHelperConfig.get().swapMinDelayMillis,
+                        ShieldHelperConfig.get().swapMaxDelayMillis
+                ),
+                now,
+                RELEASE_SETTLE_MOVEMENT_TICKS
+        );
+    }
+
     private void executeSwap(long now) {
         ShieldHelperConfig config = ShieldHelperConfig.get();
         LocalPlayer player = this.minecraft.player;
         int axeSlot = findItem(player, false);
-        if (!canContinue(player, this.target, true, config) || !selectSlot(player, axeSlot)) {
+        if (!canContinue(player, this.target, config) || !selectSlot(player, axeSlot)) {
             restoreOrStop(config, now);
             return;
         }
 
-        transition(State.WAITING_TO_ATTACK, delayMillis(config, config.firstAttackDelayMillis), now);
+        transition(
+                State.WAITING_TO_ATTACK,
+                delayRange(
+                        config,
+                        config.firstAttackMinDelayMillis,
+                        config.firstAttackMaxDelayMillis
+                ),
+                now
+        );
     }
 
     private void executeFirstAttack(long now) {
         ShieldHelperConfig config = ShieldHelperConfig.get();
         LocalPlayer player = this.minecraft.player;
         int axeSlot = findItem(player, false);
-        if (!canContinue(player, this.target, true, config) || !selectSlot(player, axeSlot)) {
+        if (!canContinue(player, this.target, config) || !selectSlot(player, axeSlot)) {
             restoreOrStop(config, now);
             return;
         }
 
-        attack(player, this.target);
-        ShieldHelperRuntime.triggerCooldownTicks = Math.max(0, config.attackCooldownTicks);
-        player.swing(InteractionHand.MAIN_HAND);
-        if (config.stunning) {
-            transition(State.WAITING_TO_STUN, stunDelayMillis(config), now);
-        } else {
+        if (usesImmediateFirstAttack(config.blatantMode, config.superBlatantMode)) {
+            // The intercepted vanilla call already resolved an entity under the
+            // crosshair. Aggressive modes prioritize making that axe hit happen now;
+            // staging it through another aim handshake can swallow the click when
+            // either player moves before the later synchronization tick.
+            attack(player, this.target);
+            if (shouldSendImmediateFirstSwing(this.firstAttackRunsInsideInterceptedClick)) {
+                // A released-use path can defer this branch beyond the original
+                // Minecraft.startAttack call, so it must provide its own swing.
+                player.swing(InteractionHand.MAIN_HAND);
+            }
+            // Inline, Minecraft.startAttack supplies the normal swing after the
+            // intercepted gameMode.attack returns; duplicating it would send two.
+            finishAttackStage(AttackStage.FIRST, axeSlot, config, now);
+            primeFastStunRotation(player, config);
+            return;
+        }
+
+        if (!beginAimedAttack(player, config, AttackStage.FIRST, axeSlot, now)) {
             restoreOrStop(config, now);
         }
     }
@@ -240,110 +563,693 @@ public final class ShieldSequenceController {
         ShieldHelperConfig config = ShieldHelperConfig.get();
         LocalPlayer player = this.minecraft.player;
         int secondarySlot = getStunSlot(player, config);
-        if (!canContinue(player, this.target, false, config) || !selectSlot(player, secondarySlot)) {
+        RotationMath.Rotation publishedRotation = new RotationMath.Rotation(
+                this.lastKnownServerYaw,
+                this.lastKnownServerPitch
+        );
+        if (!canContinue(player, this.target, config) || !selectSlot(player, secondarySlot)) {
             restoreOrStop(config, now);
             return;
         }
 
+        boolean fastRotationReady = this.serverRotationKnown
+                && this.lastPublishedEyePosition != null
+                && rotationIntersectsTarget(
+                this.lastPublishedEyePosition,
+                this.target.getBoundingBox(),
+                publishedRotation,
+                attackReach(player, config)
+        );
+        if (!fastRotationReady) {
+            // A moving target can leave the one-tick fast ray. Preserve the web
+            // sequence by falling back to the normal published-aim handshake
+            // instead of silently restoring without ever sending the stun hit.
+            if (!beginAimedAttack(player, config, AttackStage.STUN, secondarySlot, now)) {
+                restoreOrStop(config, now);
+            }
+            return;
+        }
+
+        // The first hit already published a target-valid rotation. Reuse it on
+        // the next client tick instead of starting another three-tick aiming
+        // handshake, keeping the extra stun click within one 50 ms tick.
         attack(player, this.target);
         player.swing(InteractionHand.MAIN_HAND);
-        this.restoreSlot = secondarySlot;
+        finishAttackStage(AttackStage.STUN, secondarySlot, config, now);
+    }
+
+    private boolean beginAimedAttack(LocalPlayer player, ShieldHelperConfig config,
+                                     AttackStage stage, int selectedSlot, long now) {
+        if (!canContinue(player, this.target, config)
+                || !Inventory.isHotbarSlot(selectedSlot)
+                || player.getInventory().getSelectedSlot() != selectedSlot) {
+            return false;
+        }
+
+        this.attackStage = stage;
+        this.attackSlot = selectedSlot;
+        this.attackSentRotation = null;
+        this.attackRotationReady = false;
+        transition(State.WAITING_FOR_ATTACK_INPUT, ATTACK_INPUT_TIMEOUT_MILLIS, now);
+        boolean queued = VanillaWebInteraction.begin(
+                this.minecraft,
+                player,
+                this,
+                () -> prepareAimedAttack(player, this.target, config),
+                () -> isAimedAttackSynchronized(player, this.target, config),
+                () -> isAimedAttackSynchronized(player, this.target, config),
+                () -> executeAimedAttack(player, this.target, config),
+                this::handleAttackCancellation
+        );
+        if (!queued) {
+            clearAttackAim();
+        }
+        return queued;
+    }
+
+    private boolean prepareAimedAttack(LocalPlayer player, LivingEntity target,
+                                       ShieldHelperConfig config) {
+        if (this.state != State.WAITING_FOR_ATTACK_INPUT
+                || this.attackStage == null
+                || !canContinue(player, target, config)
+                || player != this.minecraft.player
+                || player.getInventory().getSelectedSlot() != this.attackSlot) {
+            return false;
+        }
+
+        double reach = attackReach(player, config);
+        if (VanillaWebInteraction.actionReady(this) && this.attackSentRotation != null) {
+            if (rotationIntersectsTarget(
+                    player.getEyePosition(),
+                    target.getBoundingBox(),
+                    this.attackSentRotation,
+                    reach
+            )) {
+                if (usesSilentAim(config)) {
+                    SilentRotation.set(
+                            this.attackSentRotation.yaw(),
+                            this.attackSentRotation.pitch(),
+                            this
+                    );
+                }
+                this.attackRotationReady = true;
+                return true;
+            }
+            VanillaWebInteraction.invalidateReady(this);
+        }
+
+        RotationMath.Rotation desired = RotationMath.toTarget(
+                player.getEyePosition(),
+                target.getBoundingBox().getCenter()
+        );
+        if (desired == null) {
+            return false;
+        }
+
+        boolean silentAim = usesSilentAim(config);
+        RotationMath.Rotation nextRotation;
+        if (silentAim) {
+            nextRotation = RotationMath.stepToward(
+                    this.lastKnownServerYaw,
+                    this.lastKnownServerPitch,
+                    desired,
+                    this.minecraft.options.sensitivity().get(),
+                    config.superBlatantMode ? 180.0F : MAX_WEB_YAW_STEP_DEGREES,
+                    config.superBlatantMode ? 180.0F : MAX_WEB_PITCH_STEP_DEGREES
+            );
+            if (nextRotation == null) {
+                return false;
+            }
+            SilentRotation.set(nextRotation.yaw(), nextRotation.pitch(), this);
+        } else {
+            nextRotation = new RotationMath.Rotation(player.getYRot(), player.getXRot());
+        }
+
+        this.attackSentRotation = nextRotation;
+        this.attackRotationReady = rotationIntersectsTarget(
+                player.getEyePosition(),
+                target.getBoundingBox(),
+                nextRotation,
+                reach
+        );
+        // Legit mode never moves the user's camera. If their own ray has left
+        // the target, stop instead of sending an entity-id-only attack.
+        return silentAim || this.attackRotationReady;
+    }
+
+    private boolean isAimedAttackSynchronized(LocalPlayer player, LivingEntity target,
+                                              ShieldHelperConfig config) {
+        if (this.state != State.WAITING_FOR_ATTACK_INPUT
+                || this.attackStage == null || !this.attackRotationReady
+                || this.attackSentRotation == null
+                || this.lastPublishedEyePosition == null
+                || player != this.minecraft.player
+                || !canContinue(player, target, config)
+                || player.getInventory().getSelectedSlot() != this.attackSlot) {
+            return false;
+        }
+        if (usesSilentAim(config) && !SilentRotation.ownedBy(this)) {
+            return false;
+        }
+        return rotationIntersectsTarget(
+                this.lastPublishedEyePosition,
+                target.getBoundingBox(),
+                this.attackSentRotation,
+                attackReach(player, config)
+        );
+    }
+
+    private void executeAimedAttack(LocalPlayer player, LivingEntity target,
+                                    ShieldHelperConfig config) {
+        if (!isAimedAttackSynchronized(player, target, config)) {
+            handleAttackCancellation();
+            return;
+        }
+
+        AttackStage completedStage = this.attackStage;
+        int completedSlot = this.attackSlot;
+        attack(player, target);
+        player.swing(InteractionHand.MAIN_HAND);
+        clearAttackAim();
+
+        long now = System.nanoTime();
+        finishAttackStage(completedStage, completedSlot, config, now);
+    }
+
+    private void finishAttackStage(AttackStage completedStage, int completedSlot,
+                                   ShieldHelperConfig config, long now) {
+        if (completedStage == AttackStage.FIRST) {
+            ShieldHelperRuntime.triggerCooldownTicks = Math.max(0, config.attackCooldownTicks);
+            if (config.stunning) {
+                transitionAfterMovement(
+                        State.WAITING_TO_STUN,
+                        stunDoubleClickDelay(config),
+                        now
+                );
+            } else {
+                restoreOrStop(config, now);
+            }
+            return;
+        }
+
+        this.restoreSlot = completedSlot;
         if (config.stunWeb) {
-            transition(State.WAITING_TO_WEB, delayMillis(config, config.stunWebDelayMillis), now);
+            this.webAttempt = 1;
+            transition(
+                    State.WAITING_TO_BEGIN_WEB_AFTER_MOVEMENT,
+                    webInputTimeoutMillis(),
+                    now
+            );
         } else {
             restoreOrStop(config, now);
         }
     }
 
-    private void executeStunWeb(long now) {
+    private void handleAttackCancellation() {
+        clearAttackAim();
         ShieldHelperConfig config = ShieldHelperConfig.get();
-        LocalPlayer player = this.minecraft.player;
-        if (canContinueForWeb(player, this.target, config)) {
-            int webSlot = findHotbarCobweb(player);
-            WebPlacementPlanner.Plan plan = this.webPlacementPlanner.findBestPlacement(player, this.target);
-            if (webSlot != Inventory.NOT_FOUND_INDEX && plan != null
-                    && this.webPlacementPlanner.isPlanValid(player, this.target, plan)
-                    && selectSlot(player, webSlot)) {
-                this.webPlan = plan;
-                transition(State.WAITING_FOR_WEB_INPUT, WEB_INPUT_TIMEOUT_MILLIS, now);
-                boolean queued = VanillaWebInteraction.begin(
-                        this.minecraft,
-                        player,
-                        this,
-                        () -> prepareVanillaWeb(player, this.target, webSlot, plan, config),
-                        () -> executeVanillaWeb(player, this.target, webSlot, plan, config),
-                        this::abortSequence
-                );
-                if (queued) {
-                    return;
-                }
-                this.webPlan = null;
-            }
+        if (this.state == State.WAITING_FOR_ATTACK_INPUT) {
+            restoreOrStop(config, System.nanoTime());
+        } else {
+            abortSequence();
         }
-
-        finishAfterWeb(config, now);
     }
 
-    private boolean prepareVanillaWeb(LocalPlayer player, LivingEntity target, int webSlot,
-                                      WebPlacementPlanner.Plan plan, ShieldHelperConfig config) {
-        LocalPlayer currentPlayer = this.minecraft.player;
-        if (this.state != State.WAITING_FOR_WEB_INPUT || this.webPlan != plan
-                || currentPlayer != player || !canContinueForWeb(currentPlayer, target, config)
-                || !isCobwebInSlot(currentPlayer, webSlot)
-                || currentPlayer.getInventory().getSelectedSlot() != webSlot
-                || !this.webPlacementPlanner.isPlanValid(currentPlayer, target, plan)) {
+    private void clearAttackAim() {
+        this.attackStage = null;
+        this.attackSlot = Inventory.NOT_FOUND_INDEX;
+        this.attackSentRotation = null;
+        this.attackRotationReady = false;
+    }
+
+    private void beginWebAfterStunMovement(LocalPlayer player) {
+        if (this.state != State.WAITING_TO_BEGIN_WEB_AFTER_MOVEMENT) {
+            return;
+        }
+        ShieldHelperConfig config = ShieldHelperConfig.get();
+        long now = System.nanoTime();
+        if (canContinueForWeb(player, this.target, config)
+                && (beginStunWeb(player, config, now)
+                || scheduleSecondWeb(player, config, now, null))) {
+            return;
+        }
+        restoreOrStop(config, now);
+    }
+
+    private boolean beginStunWeb(LocalPlayer player, ShieldHelperConfig config, long now) {
+        if (!primeStunWeb(player, config, now)) {
             return false;
         }
 
-        RotationMath.Rotation rotation = plan.rotation();
-        if (config.blatantMode) {
-            SilentRotation.set(rotation.yaw(), rotation.pitch(), this);
-        } else {
-            SilentRotation.stop(this);
-            currentPlayer.setYRot(rotation.yaw());
-            currentPlayer.setXRot(rotation.pitch());
-        }
+        int webDelay = delayRange(
+                config,
+                config.stunWebMinDelayMillis,
+                config.stunWebMaxDelayMillis
+        );
+        this.webNotBeforeNanos = deadline(now, webDelay);
+        transition(State.WAITING_FOR_WEB_INPUT, webInputTimeoutMillis() + webDelay, now);
         return true;
     }
 
-    private void executeVanillaWeb(LocalPlayer player, LivingEntity target, int webSlot,
-                                   WebPlacementPlanner.Plan plan, ShieldHelperConfig config) {
+    private boolean primeStunWeb(LocalPlayer player, ShieldHelperConfig config, long now) {
+        if (!canContinueForWeb(player, this.target, config)) {
+            return false;
+        }
+
+        int candidateWebSlot = findHotbarCobweb(player);
+        WebPlacementPlanner.Plan candidatePlan = findWebPlacement(
+                player,
+                this.target,
+                config,
+                this.webAttempt == 2 ? this.recoveryExcludedWebPos : null,
+                this.webAttempt == 2
+        );
+        if (!isCobwebInSlot(player, candidateWebSlot) || candidatePlan == null
+                || !this.webPlacementPlanner.isPlanValid(
+                player,
+                this.target,
+                candidatePlan,
+                latencyLeadTicks()
+        )) {
+            return false;
+        }
+
+        this.webSlot = candidateWebSlot;
+        this.webPlan = candidatePlan;
+        this.webSentRotation = null;
+        this.preparedWebYawStep = 0.0D;
+        this.webRotationReady = false;
+        this.webReplanUsed = false;
+        this.webTrackedTargetFeet = targetFeetBlock(this.target);
+        this.webSlotReadyAfterMovementTick = this.movementTick + 1L;
+
+        boolean queued = VanillaWebInteraction.begin(
+                this.minecraft,
+                player,
+                this,
+                () -> prepareVanillaWeb(player, this.target, config),
+                () -> isVanillaWebSynchronized(player, this.target, config),
+                () -> isVanillaWebEligible(player, this.target, config),
+                () -> executeVanillaWeb(player, this.target, config),
+                this::handleWebCancellation
+        );
+        if (!queued) {
+            this.webPlan = null;
+            this.webSlot = Inventory.NOT_FOUND_INDEX;
+        }
+        return queued;
+    }
+
+    private WebPlacementPlanner.Plan findWebPlacement(
+            LocalPlayer player,
+            LivingEntity target,
+            ShieldHelperConfig config,
+            BlockPos excludedWebPos,
+            boolean includeUpperCandidates
+    ) {
+        return this.webPlacementPlanner.findBestPlacement(
+                player,
+                target,
+                config.superBlatantMode,
+                excludedWebPos,
+                includeUpperCandidates,
+                candidate -> isSafeAfterLastPlacement(candidate, config),
+                latencyLeadTicks()
+        );
+    }
+
+    private boolean isSafeAfterLastPlacement(WebPlacementPlanner.Plan candidate,
+                                             ShieldHelperConfig config) {
+        if (this.lastSentWebPlan == null || !Double.isFinite(this.lastSentWebYawStep)) {
+            return true;
+        }
+        if (!distinctWebGeometry(candidate, this.lastSentWebPlan)) {
+            return false;
+        }
+
+        double candidateFinalYawStep = RotationMath.projectedFinalYawStep(
+                this.lastKnownServerYaw,
+                this.lastKnownServerPitch,
+                candidate.rotation(),
+                this.minecraft.options.sensitivity().get(),
+                config.superBlatantMode ? 180.0F : MAX_WEB_YAW_STEP_DEGREES,
+                config.superBlatantMode ? 180.0F : MAX_WEB_PITCH_STEP_DEGREES,
+                WEB_ROTATION_TOLERANCE_DEGREES
+        );
+        if (!Double.isFinite(candidateFinalYawStep)) {
+            return false;
+        }
+        return isPlacementYawStepSafe(
+                this.lastSentWebYawStep,
+                candidateFinalYawStep,
+                RotationMath.mouseStepDegrees(this.minecraft.options.sensitivity().get())
+        );
+    }
+
+    private void handleWebCancellation() {
+        ShieldHelperConfig config = ShieldHelperConfig.get();
+        LocalPlayer player = this.minecraft.player;
+        if (scheduleSecondWeb(player, config, System.nanoTime(), null)) {
+            return;
+        }
+        if (this.state == State.WAITING_FOR_WEB_INPUT
+                && player != null && player == this.sequencePlayer) {
+            // Cancellation can run from LocalPlayer's RETURN hook, after
+            // sendPosition but before CLIENT_TICK_END. Defer every web restore,
+            // including single-web mode, so no carried-item packet leaks there.
+            this.webUseAwaitingMovementReset = true;
+            this.webPlan = null;
+            finishAfterWeb(
+                    config,
+                    System.nanoTime(),
+                    WEB_USE_SETTLE_MOVEMENT_TICKS
+            );
+            return;
+        }
+        abortSequence();
+    }
+
+    private boolean scheduleSecondWeb(LocalPlayer player, ShieldHelperConfig config, long now,
+                                      BlockPos excludedWebPos) {
+        return scheduleSecondWeb(player, config, now, excludedWebPos, null, false);
+    }
+
+    private boolean scheduleSecondWeb(LocalPlayer player, ShieldHelperConfig config, long now,
+                                      BlockPos excludedWebPos, BlockPos attemptedWebPos,
+                                      boolean interactionSent) {
+        boolean validContext = canContinueForWeb(player, this.target, config);
+        if (!shouldScheduleSecondWeb(this.doubleWebRequested, this.webAttempt, validContext)) {
+            return false;
+        }
+
+        this.webAttempt = 2;
+        this.secondWebStartAttempts = 0;
+        this.firstWebInteractionSent = interactionSent;
+        this.firstWebAttemptPos = attemptedWebPos == null ? null : attemptedWebPos.immutable();
+        this.smartWebObservationMovements = 0;
+        this.smartWebConsecutiveObservations = 0;
+        this.firstWebPredictionSequence = this.latencyCompensationEnabled && interactionSent
+                ? this.webPacketSequenceThisAction
+                : -1;
+        this.firstWebPredictionAcknowledged = false;
+        this.firstWebServerConfirmed = false;
+        this.recoveryExcludedWebPos = excludedWebPos == null ? null : excludedWebPos.immutable();
+        this.webPlan = null;
+        this.webSentRotation = null;
+        this.webSlot = Inventory.NOT_FOUND_INDEX;
+        this.webRotationReady = false;
+        this.webReplanUsed = false;
+        this.webTrackedTargetFeet = null;
+        this.webNotBeforeNanos = 0L;
+        this.webSlotReadyAfterMovementTick = 0L;
+
+        // This separates both web actions even when the first one failed before
+        // useItemOn. CLIENT_TICK_END clears the first action while stationary.
+        transition(
+                State.WAITING_FOR_SECOND_WEB_AFTER_MOVEMENT,
+                webInputTimeoutMillis(),
+                now
+        );
+        return true;
+    }
+
+    private void beginSecondWebAfterMovement(LocalPlayer player) {
+        if (this.state != State.WAITING_FOR_SECOND_WEB_AFTER_MOVEMENT) {
+            return;
+        }
+
+        // The client-tick boundary that reached this hook has separated both
+        // attempts. It is now safe for a later second use to own the reset flag.
+        this.webUseAwaitingMovementReset = false;
+        ShieldHelperConfig config = ShieldHelperConfig.get();
+        long now = System.nanoTime();
+        if (!canContinueForWeb(player, this.target, config)) {
+            abortSequence();
+            return;
+        }
+
+        if (this.smartDoubleWebRequested) {
+            this.smartWebObservationMovements++;
+            boolean locallyObservedWeb = this.minecraft.level != null
+                    && this.firstWebAttemptPos != null
+                    && this.minecraft.level.getBlockState(this.firstWebAttemptPos).is(Blocks.COBWEB);
+            this.smartWebConsecutiveObservations = locallyObservedWeb
+                    ? this.smartWebConsecutiveObservations + 1
+                    : 0;
+            boolean acknowledged = this.firstWebPredictionAcknowledged;
+            boolean confirmedWeb = acknowledged && this.firstWebServerConfirmed;
+            int availableWebs = countHotbarCobwebs(player);
+            SmartWebDecision.Action action;
+            if (!acknowledged && locallyObservedWeb) {
+                SmartWebDecision.Assessment assessment = SmartWebDecision.assess(
+                        this.target.getBoundingBox(),
+                        this.target.getDeltaMovement(),
+                        this.firstWebAttemptPos
+                );
+                action = assessment.secure()
+                        ? SmartWebDecision.Action.SKIP_SECURE
+                        : availableWebs > this.minimumWebReserve
+                        ? SmartWebDecision.Action.SPEND_ESCAPE
+                        : SmartWebDecision.Action.HOLD_RESERVE;
+            } else {
+                action = SmartWebDecision.decide(
+                        this.target.getBoundingBox(),
+                        this.target.getDeltaMovement(),
+                        this.firstWebAttemptPos,
+                        confirmedWeb,
+                        availableWebs,
+                        this.minimumWebReserve
+                );
+            }
+            if (waitsForSmartConfirmation(
+                    true,
+                    this.firstWebInteractionSent,
+                    acknowledged,
+                    locallyObservedWeb,
+                    action == SmartWebDecision.Action.SKIP_SECURE,
+                    this.smartWebObservationMovements,
+                    this.smartWebConsecutiveObservations,
+                    this.latencyProfile.confirmationMovements(),
+                    this.latencyProfile.stableObservations(),
+                    this.latencyProfile.pingMillis() > 0
+            )) {
+                // Wait for the exact prediction acknowledgement when possible.
+                // The latency-bounded local observation window is the fallback;
+                // an observed escape still proceeds immediately.
+                return;
+            }
+            if (action == SmartWebDecision.Action.SKIP_SECURE
+                    || action == SmartWebDecision.Action.HOLD_RESERVE) {
+                this.webPlan = null;
+                finishAfterWeb(config, now);
+                return;
+            }
+        }
+
+        this.secondWebStartAttempts++;
+        if (primeStunWeb(player, config, now)) {
+            int secondWebDelay = delayRange(
+                    config,
+                    config.secondWebMinDelayMillis,
+                    config.secondWebMaxDelayMillis
+            );
+            this.webNotBeforeNanos = deadline(now, secondWebDelay);
+            transition(
+                    State.WAITING_FOR_WEB_INPUT,
+                    webInputTimeoutMillis() + secondWebDelay,
+                    now
+            );
+            return;
+        }
+
+        if (this.secondWebStartAttempts < maximumSecondWebStartAttempts()) {
+            // Client-side block/inventory prediction can briefly lag the first
+            // interaction. Prefer a distinct block first, then permit the one
+            // attempted block only if it is still empty and no alternative worked.
+            this.recoveryExcludedWebPos = null;
+            return;
+        }
+
+        this.webPlan = null;
+        finishAfterWeb(config, now);
+    }
+
+    private boolean prepareVanillaWeb(LocalPlayer player, LivingEntity target,
+                                      ShieldHelperConfig config) {
+        LocalPlayer currentPlayer = this.minecraft.player;
+        if (!isWebPreparationState() || this.webPlan == null
+                || currentPlayer != player || !canContinueForWeb(currentPlayer, target, config)
+                || !isCobwebInSlot(currentPlayer, this.webSlot)
+                || !refreshWebPlanIfNeeded(currentPlayer, target, config)) {
+            return false;
+        }
+
+        RotationMath.Rotation targetRotation = this.webPlan.rotation();
+        boolean silentAim = usesSilentAim(config);
+        if (VanillaWebInteraction.actionReady(this) && this.webSentRotation != null) {
+            boolean localRotationUsable = silentAim || RotationMath.isLookingAt(
+                    currentPlayer.getYRot(),
+                    currentPlayer.getXRot(),
+                    this.webSentRotation,
+                    WEB_ROTATION_TOLERANCE_DEGREES
+            );
+            if (localRotationUsable && RotationMath.isLookingAt(
+                    this.webSentRotation.yaw(),
+                    this.webSentRotation.pitch(),
+                    targetRotation,
+                    WEB_ROTATION_TOLERANCE_DEGREES
+            )) {
+                if (silentAim) {
+                    SilentRotation.set(
+                            this.webSentRotation.yaw(),
+                            this.webSentRotation.pitch(),
+                            this
+                    );
+                }
+                this.webRotationReady = true;
+                return true;
+            }
+            VanillaWebInteraction.invalidateReady(this);
+        }
+
+        float currentYaw = silentAim ? this.lastKnownServerYaw : currentPlayer.getYRot();
+        float currentPitch = silentAim ? this.lastKnownServerPitch : currentPlayer.getXRot();
+        RotationMath.Rotation rotation = RotationMath.stepToward(
+                currentYaw,
+                currentPitch,
+                targetRotation,
+                this.minecraft.options.sensitivity().get(),
+                config.superBlatantMode ? 180.0F : MAX_WEB_YAW_STEP_DEGREES,
+                config.superBlatantMode ? 180.0F : MAX_WEB_PITCH_STEP_DEGREES
+        );
+        if (rotation == null) {
+            return false;
+        }
+
+        if (silentAim) {
+            SilentRotation.set(rotation.yaw(), rotation.pitch(), this);
+        } else {
+            SilentRotation.stop(this);
+            double yawDelta = RotationMath.wrapDegrees(rotation.yaw() - currentPlayer.getYRot());
+            double pitchDelta = rotation.pitch() - currentPlayer.getXRot();
+            currentPlayer.turn(yawDelta / 0.15D, pitchDelta / 0.15D);
+        }
+
+        float appliedYaw = silentAim ? rotation.yaw() : currentPlayer.getYRot();
+        float appliedPitch = silentAim ? rotation.pitch() : currentPlayer.getXRot();
+        double yawStep = Math.abs(RotationMath.wrapDegrees(appliedYaw - currentYaw));
+        double pitchStep = Math.abs(appliedPitch - currentPitch);
+        if (yawStep > 1.0E-7D || pitchStep > 1.0E-7D) {
+            this.preparedWebYawStep = yawStep;
+        }
+        this.webSentRotation = new RotationMath.Rotation(appliedYaw, appliedPitch);
+        this.webRotationReady = RotationMath.isLookingAt(
+                appliedYaw,
+                appliedPitch,
+                targetRotation,
+                WEB_ROTATION_TOLERANCE_DEGREES
+        );
+        return true;
+    }
+
+    private boolean isVanillaWebSynchronized(LocalPlayer player, LivingEntity target,
+                                             ShieldHelperConfig config) {
+        LocalPlayer currentPlayer = this.minecraft.player;
+        if (!this.webRotationReady || this.state != State.WAITING_FOR_WEB_INPUT
+                || this.webPlan == null || currentPlayer != player
+                || !canContinueForWeb(currentPlayer, target, config)
+                || !isCobwebInSlot(currentPlayer, this.webSlot)
+                || !this.webPlacementPlanner.isPlanValid(
+                currentPlayer,
+                target,
+                this.webPlan,
+                latencyLeadTicks()
+        )) {
+            return false;
+        }
+
+        float currentYaw;
+        float currentPitch;
+        if (usesSilentAim(config)) {
+            if (!SilentRotation.ownedBy(this)) {
+                return false;
+            }
+            currentYaw = SilentRotation.targetYaw(this);
+            currentPitch = SilentRotation.targetPitch(this);
+        } else {
+            currentYaw = currentPlayer.getYRot();
+            currentPitch = currentPlayer.getXRot();
+        }
+        return RotationMath.isLookingAt(
+                currentYaw,
+                currentPitch,
+                this.webPlan.rotation(),
+                WEB_ROTATION_TOLERANCE_DEGREES
+        );
+    }
+
+    private boolean isVanillaWebEligible(LocalPlayer player, LivingEntity target,
+                                         ShieldHelperConfig config) {
+        LocalPlayer currentPlayer = this.minecraft.player;
+        return System.nanoTime() >= this.webNotBeforeNanos
+                && currentPlayer == player
+                && currentPlayer.getInventory().getSelectedSlot() == this.webSlot
+                && isVanillaWebSynchronized(player, target, config);
+    }
+
+    private void executeVanillaWeb(LocalPlayer player, LivingEntity target,
+                                   ShieldHelperConfig config) {
+        boolean interactionSent = false;
+        boolean placementRecorded = false;
+        WebPlacementPlanner.Plan attemptedPlan = null;
         try {
             LocalPlayer currentPlayer = this.minecraft.player;
-            boolean rotationReady = currentPlayer != null && (config.blatantMode
-                    ? SilentRotation.active()
-                    : RotationMath.isLookingAt(
-                            currentPlayer.getYRot(),
-                            currentPlayer.getXRot(),
-                            plan.rotation(),
-                            VISIBLE_ROTATION_TOLERANCE_DEGREES
-                    ));
+            boolean rotationReady = currentPlayer != null
+                    && isVanillaWebSynchronized(currentPlayer, target, config);
+            attemptedPlan = this.webPlan;
             boolean swing = false;
-            if (this.state == State.WAITING_FOR_WEB_INPUT && this.webPlan == plan
+            if (this.state == State.WAITING_FOR_WEB_INPUT && attemptedPlan != null
                     && currentPlayer == player && rotationReady
-                    && currentPlayer.getLastSentInput() != null
-                    && currentPlayer.getLastSentInput().shift()
+                    && System.nanoTime() >= this.webNotBeforeNanos
                     && canContinueForWeb(currentPlayer, target, config)
-                    && isCobwebInSlot(currentPlayer, webSlot)
-                    && currentPlayer.getInventory().getSelectedSlot() == webSlot
-                    && this.webPlacementPlanner.isPlanValid(currentPlayer, target, plan)) {
-                SilentRotation.Snapshot rotationSnapshot = config.blatantMode
+                    && isCobwebInSlot(currentPlayer, this.webSlot)
+                    && currentPlayer.getInventory().getSelectedSlot() == this.webSlot
+                    && this.webPlacementPlanner.isPlanValid(
+                    currentPlayer,
+                    target,
+                    attemptedPlan,
+                    latencyLeadTicks()
+            )) {
+                SilentRotation.Snapshot rotationSnapshot = usesSilentAim(config)
+                        && !SilentRotation.appliedTo(currentPlayer)
                         ? SilentRotation.apply(currentPlayer)
                         : null;
                 try {
                     BlockHitResult actualHit = this.webPlacementPlanner.exactCameraHit(
                             currentPlayer,
                             target,
-                            plan
+                            attemptedPlan,
+                            latencyLeadTicks()
                     );
-                    if (actualHit != null) {
+                    if (actualHit != null && isCurrentPlacementRotationSafe(attemptedPlan)) {
+                        this.webPacketSentThisAction = false;
+                        this.webPacketSequenceThisAction = -1;
+                        this.webUseAwaitingMovementReset = true;
+                        // Set this before the call so even an exception after the
+                        // interaction packet cannot trigger an immediate slot restore.
                         InteractionResult result = this.gameMode.useItemOn(
                                 currentPlayer,
                                 InteractionHand.MAIN_HAND,
                                 actualHit
                         );
-                        swing = result instanceof InteractionResult.Success success
-                                && success.swingSource() == InteractionResult.SwingSource.CLIENT;
+                        interactionSent = this.webPacketSentThisAction;
+                        if (interactionSent) {
+                            recordSentWeb(attemptedPlan);
+                            placementRecorded = true;
+                        }
+                        if (result instanceof InteractionResult.Success success) {
+                            swing = success.swingSource() == InteractionResult.SwingSource.CLIENT;
+                        }
                     }
                 } finally {
                     if (rotationSnapshot != null) {
@@ -356,44 +1262,224 @@ public final class ShieldSequenceController {
                 currentPlayer.swing(InteractionHand.MAIN_HAND);
             }
             this.webPlan = null;
-            finishAfterWeb(config, System.nanoTime());
+            if (scheduleSecondWeb(
+                    currentPlayer,
+                    config,
+                    System.nanoTime(),
+                    recoveryExclusion(attemptedPlan, interactionSent),
+                    attemptedPlan == null ? null : attemptedPlan.webPos(),
+                    interactionSent
+            )) {
+                return;
+            }
+            finishAfterWeb(
+                    config,
+                    System.nanoTime(),
+                    webRestoreMovementTicks(interactionSent)
+            );
             advanceReady(System.nanoTime());
         } catch (RuntimeException exception) {
+            interactionSent = interactionSent || this.webPacketSentThisAction;
+            if (interactionSent && !placementRecorded) {
+                recordSentWeb(attemptedPlan);
+            }
+            if (scheduleSecondWeb(
+                    this.minecraft.player,
+                    config,
+                    System.nanoTime(),
+                    recoveryExclusion(attemptedPlan, interactionSent),
+                    attemptedPlan == null ? null : attemptedPlan.webPos(),
+                    interactionSent
+            )) {
+                ShieldHelperMod.LOGGER.warn(
+                        "Shield Helper first web interaction failed; retrying with a fresh plan.",
+                        exception
+                );
+                return;
+            }
             abortSequence();
             ShieldHelperMod.LOGGER.warn("Shield Helper vanilla web interaction failed.", exception);
         }
     }
 
-    private void finishAfterWeb(ShieldHelperConfig config, long now) {
-        int targetSlot = config.switchBackAfterAttack ? this.originalSlot : this.restoreSlot;
-        if (!Inventory.isHotbarSlot(targetSlot)) {
-            finishSequence();
+    private void recordSentWeb(WebPlacementPlanner.Plan sentPlan) {
+        if (sentPlan == null) {
             return;
         }
+        this.lastSentWebPlan = sentPlan;
+        this.lastSentWebYawStep = Math.abs(this.preparedWebYawStep);
+    }
 
+    private boolean isCurrentPlacementRotationSafe(WebPlacementPlanner.Plan candidate) {
+        if (this.lastSentWebPlan == null || !Double.isFinite(this.lastSentWebYawStep)) {
+            return true;
+        }
+        return distinctWebGeometry(candidate, this.lastSentWebPlan)
+                && isPlacementYawStepSafe(
+                this.lastSentWebYawStep,
+                this.preparedWebYawStep,
+                RotationMath.mouseStepDegrees(this.minecraft.options.sensitivity().get())
+        );
+    }
+
+    private boolean refreshWebPlanIfNeeded(LocalPlayer player, LivingEntity target,
+                                           ShieldHelperConfig config) {
+        if (config.superBlatantMode) {
+            boolean currentPlanValid = this.webPlacementPlanner.isPlanValid(
+                    player,
+                    target,
+                    this.webPlan,
+                    latencyLeadTicks()
+            );
+            boolean armedRotationStillValid = armedWebRotationStillTargetsCurrentHit(player);
+            if (keepsArmedSuperWebPlan(
+                    VanillaWebInteraction.actionReady(this),
+                    currentPlanValid,
+                    armedRotationStillValid
+            )) {
+                // A server-synchronized plan must survive the preparation call in
+                // the action tick. Replanning here would invalidate readiness every
+                // tick while either player is moving and starve placement forever.
+                this.webTrackedTargetFeet = targetFeetBlock(target);
+                return true;
+            }
+            WebPlacementPlanner.Plan replacement = findWebPlacement(
+                    player,
+                    target,
+                    config,
+                    this.webAttempt == 2 ? this.recoveryExcludedWebPos : null,
+                    this.webAttempt == 2
+            );
+            boolean replacementValid = replacement != null
+                    && this.webPlacementPlanner.isPlanValid(
+                    player,
+                    target,
+                    replacement,
+                    latencyLeadTicks()
+            );
+            if (!replacementValid) {
+                if (!currentPlanValid || armedRotationStillValid) {
+                    return currentPlanValid;
+                }
+                RotationMath.Rotation refreshedRotation = RotationMath.toTarget(
+                        player.getEyePosition(),
+                        this.webPlan.intendedHit().getLocation()
+                );
+                WebPlacementPlanner.Plan refreshedPlan = refreshedRotation == null
+                        ? null
+                        : new WebPlacementPlanner.Plan(
+                        this.webPlan.webPos(),
+                        this.webPlan.intendedHit(),
+                        refreshedRotation
+                );
+                if (refreshedPlan == null || !isSafeAfterLastPlacement(refreshedPlan, config)) {
+                    return false;
+                }
+                this.webPlan = refreshedPlan;
+                this.webRotationReady = false;
+                VanillaWebInteraction.invalidateReady(this);
+                this.webTrackedTargetFeet = targetFeetBlock(target);
+                return true;
+            }
+
+            if (!sameWebPlan(this.webPlan, replacement)) {
+                this.webPlan = replacement;
+                this.webRotationReady = false;
+                VanillaWebInteraction.invalidateReady(this);
+            }
+            this.webTrackedTargetFeet = targetFeetBlock(target);
+            return true;
+        }
+
+        BlockPos currentTargetFeet = targetFeetBlock(target);
+        boolean targetChangedCell = currentTargetFeet != null
+                && !currentTargetFeet.equals(this.webTrackedTargetFeet);
+        boolean currentPlanValid = this.webPlacementPlanner.isPlanValid(
+                player,
+                target,
+                this.webPlan,
+                latencyLeadTicks()
+        );
+        if (keepsCurrentWebPlan(targetChangedCell, this.webReplanUsed, currentPlanValid)) {
+            return true;
+        }
+        if (this.webReplanUsed) {
+            // Crossing another block does not invalidate the one replacement we
+            // already synchronized. Keep it until its geometry actually goes stale.
+            return currentPlanValid;
+        }
+
+        this.webReplanUsed = true;
+        WebPlacementPlanner.Plan replacement = findWebPlacement(
+                player,
+                target,
+                config,
+                this.webAttempt == 2 ? this.recoveryExcludedWebPos : null,
+                this.webAttempt == 2
+        );
+        if (replacement == null
+                || !this.webPlacementPlanner.isPlanValid(
+                player,
+                target,
+                replacement,
+                latencyLeadTicks()
+        )) {
+            return false;
+        }
+
+        this.webPlan = replacement;
+        this.webTrackedTargetFeet = currentTargetFeet;
+        this.webRotationReady = false;
+        VanillaWebInteraction.invalidateReady(this);
+        return true;
+    }
+
+    private void finishWebWithoutPlacement(ShieldHelperConfig config, long now) {
+        VanillaWebInteraction.stop(this);
+        this.webPlan = null;
+        if (scheduleSecondWeb(this.minecraft.player, config, now, null)) {
+            return;
+        }
+        finishAfterWeb(config, now);
+    }
+
+    private void finishAfterWeb(ShieldHelperConfig config, long now) {
+        finishAfterWeb(config, now, 1);
+    }
+
+    private void finishAfterWeb(ShieldHelperConfig config, long now, int movementTicks) {
+        int targetSlot = config.switchBackAfterAttack ? this.originalSlot : this.restoreSlot;
         int restoreDelay = config.switchBackAfterAttack
-                ? delayMillis(config, config.switchBackDelayMillis)
+                ? delayRange(
+                        config,
+                        config.switchBackMinDelayMillis,
+                        config.switchBackMaxDelayMillis
+                )
                 : 0;
         this.restoreSlot = targetSlot;
-        transition(State.WAITING_TO_RESTORE, restoreDelay, now);
+        transitionAfterMovementTicks(State.WAITING_TO_RESTORE, restoreDelay, now, movementTicks);
     }
 
     private void restoreOrStop(ShieldHelperConfig config, long now) {
-        if (!config.switchBackAfterAttack) {
-            finishSequence();
-            return;
-        }
-
-        this.restoreSlot = this.originalSlot;
-        transition(
+        this.restoreSlot = config.switchBackAfterAttack
+                ? this.originalSlot
+                : Inventory.NOT_FOUND_INDEX;
+        transitionAfterMovement(
                 State.WAITING_TO_RESTORE,
-                delayMillis(config, config.switchBackDelayMillis),
+                config.switchBackAfterAttack
+                        ? delayRange(
+                                config,
+                                config.switchBackMinDelayMillis,
+                                config.switchBackMaxDelayMillis
+                        )
+                        : 0,
                 now
         );
     }
 
     private void executeRestore() {
         LocalPlayer player = this.minecraft.player;
+        this.webUseAwaitingMovementReset = false;
         if (player != null && Inventory.isHotbarSlot(this.restoreSlot)) {
             selectSlot(player, this.restoreSlot);
         }
@@ -403,15 +1489,250 @@ public final class ShieldSequenceController {
     private void transition(State nextState, int delayMillis, long now) {
         this.state = nextState;
         this.readyAtNanos = deadline(now, delayMillis);
+        this.readyAfterMovementTick = this.movementTick;
+    }
+
+    private void transitionAfterMovement(State nextState, int delayMillis, long now) {
+        transitionAfterMovementTicks(nextState, delayMillis, now, 1);
+    }
+
+    private void transitionAfterMovementTicks(State nextState, int delayMillis, long now,
+                                              int movementTicks) {
+        this.state = nextState;
+        this.readyAtNanos = deadline(now, delayMillis);
+        this.readyAfterMovementTick = this.movementTick + Math.max(1, movementTicks);
+    }
+
+    private boolean transitionIsReady(long now) {
+        return transitionReady(
+                this.state == State.WAITING_TO_STUN,
+                now,
+                this.readyAtNanos,
+                this.movementTick,
+                this.readyAfterMovementTick
+        );
+    }
+
+    static boolean transitionReady(boolean stunDoubleClick, long now, long readyAtNanos,
+                                   long movementTick, long readyAfterMovementTick) {
+        if (movementTick < readyAfterMovementTick) {
+            return false;
+        }
+        // The stun delay is constrained to one client tick. If the sampled
+        // deadline lands a fraction after the next tick boundary, waiting for
+        // another tick would turn a <=50 ms double click into >=100 ms.
+        return stunDoubleClick || now >= readyAtNanos;
     }
 
     static long deadline(long now, int delayMillis) {
         return now + TimeUnit.MILLISECONDS.toNanos(Math.max(0, delayMillis));
     }
 
+    static int webRestoreMovementTicks(boolean interactionSent) {
+        return interactionSent ? WEB_USE_SETTLE_MOVEMENT_TICKS : 1;
+    }
+
+    static boolean keepsCurrentWebPlan(boolean targetChangedCell, boolean replanUsed,
+                                       boolean currentPlanValid) {
+        return currentPlanValid && (!targetChangedCell || replanUsed);
+    }
+
+    static long deferPastUpcomingMovement(long currentMovementTick, long readyAfterMovementTick) {
+        if (readyAfterMovementTick <= currentMovementTick
+                || readyAfterMovementTick == Long.MAX_VALUE) {
+            return readyAfterMovementTick;
+        }
+        return readyAfterMovementTick + 1L;
+    }
+
+    static boolean canRestoreImmediatelyOnAbort(boolean attackAwaitingMovementReset,
+                                                 boolean webUseAwaitingMovementReset,
+                                                 boolean afterMovementPacketPhase) {
+        return !attackAwaitingMovementReset
+                && !webUseAwaitingMovementReset
+                && !afterMovementPacketPhase;
+    }
+
+    static boolean shouldScheduleSecondWeb(boolean doubleWebRequested, int webAttempt,
+                                           boolean validContext) {
+        return doubleWebRequested && webAttempt == 1 && validContext;
+    }
+
+    static boolean acknowledgesPrediction(int acknowledgedSequence, int expectedSequence) {
+        return expectedSequence >= 0 && acknowledgedSequence >= expectedSequence;
+    }
+
+    static boolean waitsForSmartConfirmation(boolean smartMode, boolean interactionSent,
+                                              boolean predictionAcknowledged,
+                                              boolean locallyObservedWeb,
+                                              boolean secureLookingWeb,
+                                              int observedMovementPhases,
+                                              int consecutiveWebObservations,
+                                              int missGraceMovements,
+                                              int stableObservations,
+                                              boolean waitForAcknowledgementGrace) {
+        if (!smartMode || !interactionSent || predictionAcknowledged) {
+            return false;
+        }
+        if (locallyObservedWeb) {
+            return secureLookingWeb
+                    && (consecutiveWebObservations < Math.max(1, stableObservations)
+                    || waitForAcknowledgementGrace
+                    && observedMovementPhases < Math.max(1, missGraceMovements));
+        }
+        return observedMovementPhases < Math.max(1, missGraceMovements);
+    }
+
+    private int webInputTimeoutMillis() {
+        return Math.max(WEB_INPUT_TIMEOUT_MILLIS, this.latencyProfile.timeoutMillis());
+    }
+
+    private int latencyLeadTicks() {
+        return this.latencyCompensationEnabled ? this.latencyProfile.leadTicks() : 0;
+    }
+
+    private int maximumSecondWebStartAttempts() {
+        return maximumSecondWebStartAttempts(this.latencyProfile);
+    }
+
+    static int maximumSecondWebStartAttempts(LatencyCompensation.Profile profile) {
+        if (profile == null || profile.pingMillis() <= 0) {
+            return MINIMUM_SECOND_WEB_START_ATTEMPTS;
+        }
+        return Math.max(MINIMUM_SECOND_WEB_START_ATTEMPTS, profile.confirmationMovements());
+    }
+
+    static BlockPos recoveryExclusion(WebPlacementPlanner.Plan attemptedPlan,
+                                      boolean interactionSent) {
+        return interactionSent && attemptedPlan != null ? attemptedPlan.webPos() : null;
+    }
+
+    static boolean distinctWebGeometry(WebPlacementPlanner.Plan candidate,
+                                       WebPlacementPlanner.Plan previous) {
+        if (candidate == null || previous == null) {
+            return candidate != previous;
+        }
+        return !candidate.webPos().equals(previous.webPos())
+                || !candidate.intendedHit().getBlockPos().equals(
+                previous.intendedHit().getBlockPos()
+        )
+                || candidate.intendedHit().getDirection()
+                != previous.intendedHit().getDirection()
+                || candidate.intendedHit().getLocation().distanceToSqr(
+                previous.intendedHit().getLocation()
+        ) > 1.0E-8D;
+    }
+
+    static boolean isPlacementYawStepSafe(double previousStep, double candidateStep,
+                                           double mouseStepDegrees) {
+        if (!Double.isFinite(previousStep) || !Double.isFinite(candidateStep)
+                || !Double.isFinite(mouseStepDegrees) || mouseStepDegrees <= 0.0D) {
+            return false;
+        }
+        if (candidateStep <= 2.0D) {
+            return true;
+        }
+        double minimumDifference = Math.max(0.0002D, mouseStepDegrees * 0.5D);
+        return Math.abs(candidateStep - previousStep) >= minimumDifference;
+    }
+
+    static double publishedYawStep(double previousPublishedStep,
+                                   float previousYaw, float previousPitch,
+                                   float currentYaw, float currentPitch) {
+        if (!Float.isFinite(previousYaw) || !Float.isFinite(previousPitch)
+                || !Float.isFinite(currentYaw) || !Float.isFinite(currentPitch)) {
+            return previousPublishedStep;
+        }
+        double yawStep = Math.abs(RotationMath.wrapDegrees(currentYaw - previousYaw));
+        double pitchStep = Math.abs(currentPitch - previousPitch);
+        return yawStep > 1.0E-7D || pitchStep > 1.0E-7D
+                ? yawStep
+                : previousPublishedStep;
+    }
+
+    private boolean isWebPreparationState() {
+        return this.state == State.WAITING_FOR_WEB_INPUT;
+    }
+
+    private static boolean usesSilentAim(ShieldHelperConfig config) {
+        return config.blatantMode || config.superBlatantMode;
+    }
+
+    private static int stunDoubleClickDelay(ShieldHelperConfig config) {
+        return capStunDoubleClickDelay(delayRange(
+                config,
+                config.stunningMinDelayMillis,
+                config.stunningMaxDelayMillis
+        ));
+    }
+
+    static int capStunDoubleClickDelay(int sampledDelayMillis) {
+        return Math.max(
+                0,
+                Math.min(
+                        ShieldHelperConfig.MAX_STUN_DOUBLE_CLICK_DELAY_MILLIS,
+                        sampledDelayMillis
+                )
+        );
+    }
+
+    static boolean usesImmediateFirstAttack(boolean blatantMode, boolean superBlatantMode) {
+        return blatantMode || superBlatantMode;
+    }
+
+    static boolean shouldSendImmediateFirstSwing(boolean runsInsideInterceptedClick) {
+        return !runsInsideInterceptedClick;
+    }
+
+    static boolean keepsArmedSuperWebPlan(boolean actionReady, boolean currentPlanValid,
+                                          boolean armedRotationStillValid) {
+        return actionReady && currentPlanValid && armedRotationStillValid;
+    }
+
+    private boolean armedWebRotationStillTargetsCurrentHit(LocalPlayer player) {
+        if (player == null || this.webPlan == null || this.webSentRotation == null) {
+            return false;
+        }
+        RotationMath.Rotation currentRequiredRotation = RotationMath.toTarget(
+                player.getEyePosition(),
+                this.webPlan.intendedHit().getLocation()
+        );
+        return RotationMath.isLookingAt(
+                this.webSentRotation.yaw(),
+                this.webSentRotation.pitch(),
+                currentRequiredRotation,
+                WEB_ROTATION_TOLERANCE_DEGREES
+        );
+    }
+
+    static int releaseSettleMovementTicks() {
+        return RELEASE_SETTLE_MOVEMENT_TICKS;
+    }
+
+    private static int delayRange(ShieldHelperConfig config, int minimumMillis,
+                                  int maximumMillis) {
+        return config.superBlatantMode
+                ? 0
+                : StochasticDelay.gaussianRange(minimumMillis, maximumMillis);
+    }
+
+    private static boolean sameWebPlan(WebPlacementPlanner.Plan first,
+                                       WebPlacementPlanner.Plan second) {
+        if (first == second) {
+            return true;
+        }
+        return first != null && second != null
+                && first.webPos().equals(second.webPos())
+                && first.intendedHit().getBlockPos().equals(second.intendedHit().getBlockPos())
+                && first.intendedHit().getDirection() == second.intendedHit().getDirection()
+                && first.intendedHit().getLocation().equals(second.intendedHit().getLocation())
+                && first.rotation().equals(second.rotation());
+    }
+
     private boolean canStart(Player player, Entity attackedEntity, ShieldHelperConfig config) {
         if (!hasBaseContext(this.minecraft.player, config)
-                || (!config.blatantMode && ShieldHelperRuntime.triggerCooldownTicks > 0)
+                || (!usesSilentAim(config) && ShieldHelperRuntime.triggerCooldownTicks > 0)
+                || this.gameMode.isDestroying()
                 || player != this.minecraft.player
                 || !(player instanceof LocalPlayer localPlayer)
                 || !(attackedEntity instanceof LivingEntity livingTarget)
@@ -420,7 +1741,7 @@ public final class ShieldSequenceController {
             return false;
         }
 
-        return config.blatantMode || !config.requireAttackCooldown
+        return usesSilentAim(config) || !config.requireAttackCooldown
                 || localPlayer.getAttackStrengthScale(0.0F) * 100.0F
                 >= (float) config.minimumAttackStrengthPercent;
     }
@@ -436,18 +1757,18 @@ public final class ShieldSequenceController {
     }
 
     private boolean canContinue(LocalPlayer player, LivingEntity livingTarget,
-                                boolean requireShieldBlocking, ShieldHelperConfig config) {
+                                 ShieldHelperConfig config) {
         return hasBaseContext(player, config)
+                && !this.gameMode.isDestroying()
                 && livingTarget != null
                 && !livingTarget.isRemoved()
                 && livingTarget.isAlive()
-                && canAttackTarget(player, livingTarget, config)
-                && (!requireShieldBlocking || isBlocking(livingTarget));
+                && canAttackTarget(player, livingTarget, config);
     }
 
     private boolean canContinueForWeb(LocalPlayer player, LivingEntity livingTarget,
                                       ShieldHelperConfig config) {
-        return canContinue(player, livingTarget, false, config);
+        return canContinue(player, livingTarget, config);
     }
 
     private boolean canAttackTarget(LocalPlayer player, Entity attackedEntity,
@@ -456,8 +1777,6 @@ public final class ShieldSequenceController {
                 && !attackedEntity.isRemoved()
                 && attackedEntity.isAlive()
                 && attackedEntity.level() == this.minecraft.level
-                && this.minecraft.hitResult instanceof EntityHitResult entityHitResult
-                && entityHitResult.getEntity() == attackedEntity
                 && isWithinEntityReach(player, attackedEntity, config);
     }
 
@@ -492,24 +1811,10 @@ public final class ShieldSequenceController {
         return Inventory.isHotbarSlot(axeSlot) ? axeSlot : Inventory.NOT_FOUND_INDEX;
     }
 
-    private int stunDelayMillis(ShieldHelperConfig config) {
-        if (config.blatantMode) {
-            return 0;
-        }
-        int minDelay = Math.min(config.stunningMinDelayMillis, config.stunningMaxDelayMillis);
-        int maxDelay = Math.max(config.stunningMinDelayMillis, config.stunningMaxDelayMillis);
-        return minDelay == maxDelay
-                ? minDelay
-                : ThreadLocalRandom.current().nextInt(minDelay, maxDelay + 1);
-    }
-
-    private static int delayMillis(ShieldHelperConfig config, int configuredDelayMillis) {
-        return config.blatantMode ? 0 : Math.max(0, configuredDelayMillis);
-    }
-
     private static boolean isBlocking(LivingEntity entity) {
         ItemStack blockingItem = entity.getItemBlockingWith();
-        return blockingItem != null && blockingItem.is(Items.SHIELD);
+        return blockingItem != null && blockingItem.is(Items.SHIELD)
+                || entity.isUsingItem() && entity.getUseItem().is(Items.SHIELD);
     }
 
     private static int findItem(LocalPlayer player, boolean lookForMace) {
@@ -548,9 +1853,151 @@ public final class ShieldSequenceController {
         return Inventory.NOT_FOUND_INDEX;
     }
 
+    private static int countHotbarCobwebs(LocalPlayer player) {
+        if (player == null) {
+            return 0;
+        }
+
+        int count = 0;
+        for (int slot = 0; slot < Inventory.getSelectionSize(); slot++) {
+            ItemStack stack = player.getInventory().getItem(slot);
+            if (stack.is(Items.COBWEB)) {
+                count = Math.addExact(count, stack.getCount());
+            }
+        }
+        return count;
+    }
+
     private static boolean isCobwebInSlot(LocalPlayer player, int slot) {
         return player != null && Inventory.isHotbarSlot(slot)
                 && player.getInventory().getItem(slot).is(Items.COBWEB);
+    }
+
+    private static BlockPos targetFeetBlock(LivingEntity target) {
+        return target == null ? null : BlockPos.containing(
+                target.getX(),
+                target.getBoundingBox().minY,
+                target.getZ()
+        );
+    }
+
+    private void armFastStunRotation() {
+        if (this.serverRotationKnown) {
+            SilentRotation.set(this.lastKnownServerYaw, this.lastKnownServerPitch, this);
+        }
+    }
+
+    private void primeFastStunRotation(LocalPlayer player, ShieldHelperConfig config) {
+        if (this.state != State.WAITING_TO_STUN || player == null || this.target == null
+                || !usesSilentAim(config)) {
+            return;
+        }
+        RotationMath.Rotation targetRotation = RotationMath.toTarget(
+                player.getEyePosition(),
+                this.target.getBoundingBox().getCenter()
+        );
+        float currentYaw = this.serverRotationKnown ? this.lastKnownServerYaw : player.getYRot();
+        float currentPitch = this.serverRotationKnown ? this.lastKnownServerPitch : player.getXRot();
+        RotationMath.Rotation rotation = RotationMath.stepToward(
+                currentYaw,
+                currentPitch,
+                targetRotation,
+                this.minecraft.options.sensitivity().get(),
+                config.superBlatantMode ? 180.0F : MAX_WEB_YAW_STEP_DEGREES,
+                config.superBlatantMode ? 180.0F : MAX_WEB_PITCH_STEP_DEGREES
+        );
+        if (rotation != null) {
+            SilentRotation.set(rotation.yaw(), rotation.pitch(), this);
+        }
+    }
+
+    private void prepareFastStunMovementInternal(LocalPlayer player) {
+        if (this.state != State.WAITING_TO_STUN || player == null || player.input == null
+                || player.input.keyPresses == null || !SilentRotation.ownedBy(this)) {
+            return;
+        }
+        restoreFastStunMovementInternal(player);
+        ClientInputAccessor inputAccessor = (ClientInputAccessor) player.input;
+        Input originalInput = player.input.keyPresses;
+        Vec2 originalMoveVector = inputAccessor.shieldhelper$getMoveVector();
+        RotationMath.CorrectedMovement corrected = RotationMath.correctMovement(
+                originalInput,
+                originalMoveVector,
+                player.getYRot(),
+                SilentRotation.targetYaw(this)
+        );
+        this.fastStunOriginalInput = originalInput;
+        this.fastStunOriginalMoveVector = originalMoveVector;
+        player.input.keyPresses = corrected.input();
+        inputAccessor.shieldhelper$setMoveVector(corrected.moveVector());
+    }
+
+    private void restoreFastStunMovementInternal(LocalPlayer player) {
+        if (player != null && player.input != null) {
+            if (this.fastStunOriginalInput != null) {
+                player.input.keyPresses = this.fastStunOriginalInput;
+            }
+            if (this.fastStunOriginalMoveVector != null) {
+                ((ClientInputAccessor) player.input)
+                        .shieldhelper$setMoveVector(this.fastStunOriginalMoveVector);
+            }
+        }
+        this.fastStunOriginalInput = null;
+        this.fastStunOriginalMoveVector = null;
+        if (this.state != State.WAITING_TO_STUN) {
+            SilentRotation.stop(this);
+        }
+    }
+
+    private void captureServerRotation(LocalPlayer player) {
+        if (player != null && Float.isFinite(player.getYRot()) && Float.isFinite(player.getXRot())) {
+            this.lastPublishedEyePosition = player.getEyePosition();
+            if (this.serverRotationKnown) {
+                this.lastPublishedYawStep = publishedYawStep(
+                        this.lastPublishedYawStep,
+                        this.lastKnownServerYaw,
+                        this.lastKnownServerPitch,
+                        player.getYRot(),
+                        player.getXRot()
+                );
+            }
+            this.lastKnownServerYaw = player.getYRot();
+            this.lastKnownServerPitch = player.getXRot();
+            this.serverRotationKnown = true;
+            if (this.state == State.WAITING_FOR_WEB_INPUT && this.webRotationReady) {
+                // This is the yaw delta Grim retains for the placement that is
+                // armed immediately after this movement phase. If no rotation
+                // packet was needed, retain the previous published delta.
+                this.preparedWebYawStep = this.lastPublishedYawStep;
+            }
+        }
+    }
+
+    private static double attackReach(LocalPlayer player, ShieldHelperConfig config) {
+        if (player == null || config == null) {
+            return 0.0D;
+        }
+        return Math.max(0.0D, Math.min(
+                player.entityInteractionRange(),
+                config.disableDistanceBlocks
+        ) - 0.05D);
+    }
+
+    static boolean rotationIntersectsTarget(Vec3 eyePosition, AABB targetBox,
+                                            RotationMath.Rotation rotation,
+                                            double reach) {
+        if (eyePosition == null || targetBox == null || rotation == null
+                || targetBox.hasNaN() || !Double.isFinite(reach) || reach <= 0.0D
+                || !Float.isFinite(rotation.yaw()) || !Float.isFinite(rotation.pitch())) {
+            return false;
+        }
+        AABB strictBox = targetBox.inflate(1.0E-4D);
+        if (strictBox.contains(eyePosition)) {
+            return true;
+        }
+        Vec3 direction = Vec3.directionFromRotation(rotation.pitch(), rotation.yaw());
+        Vec3 rayEnd = eyePosition.add(direction.scale(reach));
+        return strictBox.clip(eyePosition, rayEnd).isPresent();
     }
 
     private boolean selectSlot(LocalPlayer player, int slot) {
@@ -572,6 +2019,9 @@ public final class ShieldSequenceController {
     }
 
     private void attack(LocalPlayer player, Entity attackedEntity) {
+        // Send exactly one entity attack. Queueing another attack-key click can
+        // make vanilla start digging the visible block in this same tick.
+        this.attackAwaitingMovementReset = true;
         this.syntheticAttack = true;
         try {
             this.gameMode.attack(player, attackedEntity);
@@ -582,7 +2032,12 @@ public final class ShieldSequenceController {
 
     private void abortSequence() {
         LocalPlayer currentPlayer = this.minecraft.player;
-        if (this.state != State.IDLE && currentPlayer != null
+        if (canRestoreImmediatelyOnAbort(
+                this.attackAwaitingMovementReset,
+                this.webUseAwaitingMovementReset,
+                this.inAfterMovementPacketPhase
+        )
+                && this.state != State.IDLE && currentPlayer != null
                 && currentPlayer == this.sequencePlayer
                 && Inventory.isHotbarSlot(this.originalSlot)) {
             selectSlot(currentPlayer, this.originalSlot);
@@ -591,25 +2046,79 @@ public final class ShieldSequenceController {
     }
 
     private void finishSequence() {
+        boolean deferFastStunCleanup = activeController == this
+                && (this.fastStunOriginalInput != null
+                || this.fastStunOriginalMoveVector != null);
+        if (!deferFastStunCleanup) {
+            restoreFastStunMovementInternal(this.sequencePlayer);
+        }
         VanillaWebInteraction.stop(this);
-        SilentRotation.stop(this);
+        if (!deferFastStunCleanup) {
+            SilentRotation.stop(this);
+        }
         this.state = State.IDLE;
         this.readyAtNanos = 0L;
+        this.readyAfterMovementTick = 0L;
         this.sequencePlayer = null;
         this.target = null;
         this.originalSlot = Inventory.NOT_FOUND_INDEX;
         this.originalItem = null;
         this.restoreSlot = Inventory.NOT_FOUND_INDEX;
+        this.webSlot = Inventory.NOT_FOUND_INDEX;
         this.webPlan = null;
+        this.webSentRotation = null;
+        this.preparedWebYawStep = 0.0D;
+        this.webRotationReady = false;
+        this.webReplanUsed = false;
+        this.webUseAwaitingMovementReset = false;
+        this.attackStage = null;
+        this.attackSlot = Inventory.NOT_FOUND_INDEX;
+        this.attackSentRotation = null;
+        this.attackRotationReady = false;
+        this.lastPublishedEyePosition = null;
+        if (!deferFastStunCleanup) {
+            this.fastStunOriginalInput = null;
+            this.fastStunOriginalMoveVector = null;
+        }
+        this.doubleWebRequested = false;
+        this.smartDoubleWebRequested = false;
+        this.minimumWebReserve = 0;
+        this.webAttempt = 0;
+        this.secondWebStartAttempts = 0;
+        this.firstWebInteractionSent = false;
+        this.smartWebObservationMovements = 0;
+        this.smartWebConsecutiveObservations = 0;
+        this.latencyCompensationEnabled = false;
+        this.latencyProfile = LatencyCompensation.profile(0, 0, 0);
+        this.webPacketSentThisAction = false;
+        this.webPacketSequenceThisAction = -1;
+        this.firstWebPredictionSequence = -1;
+        this.firstWebPredictionAcknowledged = false;
+        this.firstWebServerConfirmed = false;
+        this.attackAwaitingMovementReset = false;
+        this.firstAttackRunsInsideInterceptedClick = false;
+        this.webTrackedTargetFeet = null;
+        this.firstWebAttemptPos = null;
+        this.recoveryExcludedWebPos = null;
+        this.webNotBeforeNanos = 0L;
+        this.webSlotReadyAfterMovementTick = 0L;
     }
 
     enum State {
         IDLE,
+        WAITING_TO_RELEASE_USE,
         WAITING_TO_SWAP,
         WAITING_TO_ATTACK,
         WAITING_TO_STUN,
-        WAITING_TO_WEB,
+        WAITING_FOR_ATTACK_INPUT,
+        WAITING_TO_BEGIN_WEB_AFTER_MOVEMENT,
+        WAITING_FOR_SECOND_WEB_AFTER_MOVEMENT,
         WAITING_FOR_WEB_INPUT,
         WAITING_TO_RESTORE
+    }
+
+    private enum AttackStage {
+        FIRST,
+        STUN
     }
 }

@@ -37,6 +37,24 @@ public final class SilentRotation {
         return active;
     }
 
+    public static boolean ownedBy(Object expectedHolder) {
+        return active && holder == expectedHolder;
+    }
+
+    public static float targetYaw(Object expectedHolder) {
+        if (!ownedBy(expectedHolder)) {
+            throw new IllegalStateException("Silent rotation is not owned by the expected holder");
+        }
+        return yaw;
+    }
+
+    public static float targetPitch(Object expectedHolder) {
+        if (!ownedBy(expectedHolder)) {
+            throw new IllegalStateException("Silent rotation is not owned by the expected holder");
+        }
+        return pitch;
+    }
+
     public static boolean appliedTo(LocalPlayer player) {
         return active && player != null && Float.compare(player.getYRot(), yaw) == 0 && Float.compare(player.getXRot(), pitch) == 0;
     }
@@ -54,12 +72,10 @@ public final class SilentRotation {
         );
         player.setYRot(yaw);
         player.setXRot(pitch);
-        player.yRotO = yaw;
-        player.xRotO = pitch;
+        // Previous rotations are render interpolation state, not packet state. They must
+        // remain untouched so restoring after the movement tick does not move the camera.
         player.yBodyRot = yaw;
-        player.yBodyRotO = yaw;
         player.yHeadRot = yaw;
-        player.yHeadRotO = yaw;
         return snapshot;
     }
 

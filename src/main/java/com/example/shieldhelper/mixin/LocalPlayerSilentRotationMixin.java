@@ -1,6 +1,8 @@
 package com.example.shieldhelper.mixin;
 
 import com.example.shieldhelper.client.SilentRotation;
+import com.example.shieldhelper.client.ShieldSequenceController;
+import com.example.shieldhelper.client.VanillaWebInteraction;
 import net.minecraft.client.player.LocalPlayer;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Unique;
@@ -11,21 +13,25 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 @Mixin(LocalPlayer.class)
 public abstract class LocalPlayerSilentRotationMixin {
     @Unique
-    private SilentRotation.Snapshot shieldhelper$sendPositionSnapshot;
+    private SilentRotation.Snapshot shieldhelper$movementSnapshot;
 
-    @Inject(method = "sendPosition", at = @At("HEAD"))
-    private void shieldhelper$sendPositionHead(CallbackInfo ci) {
+    @Inject(method = "aiStep", at = @At(value = "INVOKE",
+            target = "Lnet/minecraft/client/player/ClientInput;tick()V", shift = At.Shift.AFTER))
+    private void shieldhelper$prepareWebMovement(CallbackInfo ci) {
         LocalPlayer player = (LocalPlayer) (Object) this;
+        ShieldSequenceController.prepareFastStunMovement(player);
+        VanillaWebInteraction.prepareMovement(player);
         if (SilentRotation.active() && !SilentRotation.appliedTo(player)) {
-            this.shieldhelper$sendPositionSnapshot = SilentRotation.apply(player);
+            this.shieldhelper$movementSnapshot = SilentRotation.apply(player);
         }
     }
 
-    @Inject(method = "sendPosition", at = @At("RETURN"))
-    private void shieldhelper$sendPositionTail(CallbackInfo ci) {
-        if (this.shieldhelper$sendPositionSnapshot != null) {
-            this.shieldhelper$sendPositionSnapshot.restore((LocalPlayer) (Object) this);
-            this.shieldhelper$sendPositionSnapshot = null;
+    @Inject(method = "tick", at = @At("RETURN"))
+    private void shieldhelper$restoreVisibleRotation(CallbackInfo ci) {
+        ShieldSequenceController.restoreFastStunMovement((LocalPlayer) (Object) this);
+        if (this.shieldhelper$movementSnapshot != null) {
+            this.shieldhelper$movementSnapshot.restore((LocalPlayer) (Object) this);
+            this.shieldhelper$movementSnapshot = null;
         }
     }
 }

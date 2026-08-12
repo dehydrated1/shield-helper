@@ -19,17 +19,33 @@ import java.util.Locale;
 
 public final class ShieldHelperConfig {
     public static final String SAFETY_TRUSTED_SERVERS = "trusted_servers";
+    public static final String DOUBLE_WEB_OFF = "off";
+    public static final String DOUBLE_WEB_SMART = "smart";
+    public static final String DOUBLE_WEB_ALWAYS = "always";
+    public static final String PING_COMPENSATION_OFF = "off";
+    public static final String PING_COMPENSATION_AUTO = "auto";
+    public static final String PING_COMPENSATION_MANUAL = "manual";
     public static final int DEFAULT_TOGGLE_KEY_CODE = 86;
     public static final String DEFAULT_TOGGLE_KEY_NAME = "key.keyboard.v";
     public static final double MIN_DISABLE_DISTANCE_BLOCKS = 2.0D;
     public static final double MAX_DISABLE_DISTANCE_BLOCKS = 4.0D;
     public static final double DEFAULT_DISABLE_DISTANCE_BLOCKS = 3.0D;
     public static final int MAX_DELAY_MILLIS = 250;
+    public static final int MAX_STUN_DOUBLE_CLICK_DELAY_MILLIS = 50;
     public static final int DELAY_STEP_MILLIS = 5;
-    public static final int MIN_LEGIT_STEP_DELAY_MILLIS = 50;
-    private static final int CURRENT_CONFIG_VERSION = 24;
-    private static final int DEFAULT_FIRST_ATTACK_DELAY_MILLIS = MIN_LEGIT_STEP_DELAY_MILLIS;
+    public static final int MAXIMUM_WEB_RESERVE = 16;
+    public static final int MIN_MANUAL_PING_MILLIS = 50;
+    public static final int MAX_MANUAL_PING_MILLIS = 500;
+    public static final int MANUAL_PING_STEP_MILLIS = 25;
+    public static final int DEFAULT_MANUAL_PING_MILLIS = 150;
+    public static final int MIN_PREDICTION_LEAD_CAP_TICKS = 1;
+    public static final int MAX_PREDICTION_LEAD_CAP_TICKS = 6;
+    public static final int DEFAULT_PREDICTION_LEAD_CAP_TICKS = 4;
+    private static final int CURRENT_CONFIG_VERSION = 30;
+    private static final int DEFAULT_FIRST_ATTACK_DELAY_MILLIS = 50;
     private static final int DEFAULT_STUN_WEB_DELAY_MILLIS = 100;
+    private static final int DEFAULT_SECOND_WEB_DELAY_MILLIS = 0;
+    private static final int DEFAULT_MINIMUM_WEB_RESERVE = 2;
     private static final int DEFAULT_SWITCH_BACK_DELAY_MILLIS = 50;
     private static final Gson GSON = new GsonBuilder().setPrettyPrinting().create();
 
@@ -46,18 +62,38 @@ public final class ShieldHelperConfig {
     public boolean switchBackAfterAttack = true;
     public boolean stunning = false;
     public boolean stunWeb = false;
+    public String doubleStunWebMode = DOUBLE_WEB_OFF;
+    // Serialized for compatibility with v26 configs and downgrades.
+    public boolean doubleStunWeb = false;
     public boolean requireAttackCooldown = true;
     public int minimumAttackStrengthPercent = 90;
     public int attackCooldownTicks = 8;
     public double disableDistanceBlocks = DEFAULT_DISABLE_DISTANCE_BLOCKS;
+    // Legacy single-value fields are retained for v28 migration and downgrade safety.
     public int swapDelayMillis = 0;
     public int firstAttackDelayMillis = DEFAULT_FIRST_ATTACK_DELAY_MILLIS;
+    public int swapMinDelayMillis = 0;
+    public int swapMaxDelayMillis = 0;
+    public int firstAttackMinDelayMillis = DEFAULT_FIRST_ATTACK_DELAY_MILLIS;
+    public int firstAttackMaxDelayMillis = DEFAULT_FIRST_ATTACK_DELAY_MILLIS;
     public int stunningMinDelayMillis = 50;
     public int stunningMaxDelayMillis = 50;
     public int stunWebDelayMillis = DEFAULT_STUN_WEB_DELAY_MILLIS;
+    public int stunWebMinDelayMillis = DEFAULT_STUN_WEB_DELAY_MILLIS;
+    public int stunWebMaxDelayMillis = DEFAULT_STUN_WEB_DELAY_MILLIS;
+    public int secondWebDelayMillis = DEFAULT_SECOND_WEB_DELAY_MILLIS;
+    public int secondWebMinDelayMillis = DEFAULT_SECOND_WEB_DELAY_MILLIS;
+    public int secondWebMaxDelayMillis = DEFAULT_SECOND_WEB_DELAY_MILLIS;
+    public int minimumWebReserve = DEFAULT_MINIMUM_WEB_RESERVE;
     public int switchBackDelayMillis = DEFAULT_SWITCH_BACK_DELAY_MILLIS;
+    public int switchBackMinDelayMillis = DEFAULT_SWITCH_BACK_DELAY_MILLIS;
+    public int switchBackMaxDelayMillis = DEFAULT_SWITCH_BACK_DELAY_MILLIS;
     public boolean blatantMode = false;
+    public boolean superBlatantMode = false;
     public int missPercentage = 0;
+    public String pingCompensationMode = PING_COMPENSATION_OFF;
+    public int manualPingMillis = DEFAULT_MANUAL_PING_MILLIS;
+    public int predictionLeadCapTicks = DEFAULT_PREDICTION_LEAD_CAP_TICKS;
 
     ShieldHelperConfig() {
     }
@@ -119,26 +155,111 @@ public final class ShieldHelperConfig {
         switchBackAfterAttack = true;
         stunning = false;
         stunWeb = false;
+        doubleStunWebMode = DOUBLE_WEB_OFF;
+        doubleStunWeb = false;
         requireAttackCooldown = true;
         minimumAttackStrengthPercent = 90;
         attackCooldownTicks = 8;
         disableDistanceBlocks = DEFAULT_DISABLE_DISTANCE_BLOCKS;
         swapDelayMillis = 0;
         firstAttackDelayMillis = DEFAULT_FIRST_ATTACK_DELAY_MILLIS;
+        swapMinDelayMillis = 0;
+        swapMaxDelayMillis = 0;
+        firstAttackMinDelayMillis = DEFAULT_FIRST_ATTACK_DELAY_MILLIS;
+        firstAttackMaxDelayMillis = DEFAULT_FIRST_ATTACK_DELAY_MILLIS;
         stunningMinDelayMillis = 50;
         stunningMaxDelayMillis = 50;
         stunWebDelayMillis = DEFAULT_STUN_WEB_DELAY_MILLIS;
+        stunWebMinDelayMillis = DEFAULT_STUN_WEB_DELAY_MILLIS;
+        stunWebMaxDelayMillis = DEFAULT_STUN_WEB_DELAY_MILLIS;
+        secondWebDelayMillis = DEFAULT_SECOND_WEB_DELAY_MILLIS;
+        secondWebMinDelayMillis = DEFAULT_SECOND_WEB_DELAY_MILLIS;
+        secondWebMaxDelayMillis = DEFAULT_SECOND_WEB_DELAY_MILLIS;
+        minimumWebReserve = DEFAULT_MINIMUM_WEB_RESERVE;
         switchBackDelayMillis = DEFAULT_SWITCH_BACK_DELAY_MILLIS;
+        switchBackMinDelayMillis = DEFAULT_SWITCH_BACK_DELAY_MILLIS;
+        switchBackMaxDelayMillis = DEFAULT_SWITCH_BACK_DELAY_MILLIS;
         blatantMode = false;
+        superBlatantMode = false;
         missPercentage = 0;
+        pingCompensationMode = PING_COMPENSATION_OFF;
+        manualPingMillis = DEFAULT_MANUAL_PING_MILLIS;
+        predictionLeadCapTicks = DEFAULT_PREDICTION_LEAD_CAP_TICKS;
     }
 
     public void normalize() {
         clamp();
     }
 
+    public void cycleDoubleWebMode() {
+        doubleStunWebMode = switch (doubleStunWebMode) {
+            case DOUBLE_WEB_OFF -> DOUBLE_WEB_SMART;
+            case DOUBLE_WEB_SMART -> DOUBLE_WEB_ALWAYS;
+            default -> DOUBLE_WEB_OFF;
+        };
+        clamp();
+    }
+
+    public boolean isDoubleStunWebEnabled() {
+        return !DOUBLE_WEB_OFF.equals(doubleStunWebMode);
+    }
+
+    public boolean isSmartDoubleWeb() {
+        return DOUBLE_WEB_SMART.equals(doubleStunWebMode);
+    }
+
+    public void cyclePingCompensationMode() {
+        pingCompensationMode = switch (pingCompensationMode) {
+            case PING_COMPENSATION_OFF -> PING_COMPENSATION_AUTO;
+            case PING_COMPENSATION_AUTO -> PING_COMPENSATION_MANUAL;
+            default -> PING_COMPENSATION_OFF;
+        };
+        clamp();
+    }
+
+    public boolean isPingCompensationEnabled() {
+        return !PING_COMPENSATION_OFF.equals(pingCompensationMode);
+    }
+
+    public boolean isManualPingCompensation() {
+        return PING_COMPENSATION_MANUAL.equals(pingCompensationMode);
+    }
+
+    /**
+     * Resolves the round-trip latency used by compensation without allowing a malformed
+     * server reading or config file to produce an unbounded prediction horizon.
+     */
+    public int compensationPingMillis(int measuredPingMillis) {
+        if (!isPingCompensationEnabled()) {
+            return 0;
+        }
+
+        if (isManualPingCompensation()) {
+            return clampStepped(
+                    manualPingMillis,
+                    MIN_MANUAL_PING_MILLIS,
+                    MAX_MANUAL_PING_MILLIS,
+                    MANUAL_PING_STEP_MILLIS
+            );
+        }
+
+        return Math.max(0, Math.min(measuredPingMillis, MAX_MANUAL_PING_MILLIS));
+    }
+
     public void cycleBlatantMode() {
         blatantMode = !blatantMode;
+        if (blatantMode) {
+            superBlatantMode = false;
+        }
+        clamp();
+    }
+
+    public void cycleSuperBlatantMode() {
+        superBlatantMode = !superBlatantMode;
+        if (superBlatantMode) {
+            blatantMode = false;
+            stunning = true;
+        }
         clamp();
     }
 
@@ -248,7 +369,7 @@ public final class ShieldHelperConfig {
         }
     }
 
-    private void migrate() {
+    void migrate() {
         if (configVersion < 6) {
             hotkeyToggleEnabled = true;
             toggleKeyCode = DEFAULT_TOGGLE_KEY_CODE;
@@ -294,6 +415,51 @@ public final class ShieldHelperConfig {
 
         if (configVersion < 23) {
             disableDistanceBlocks = roundToTenths(disableDistanceBlocks);
+        }
+
+        if (configVersion < 25) {
+            superBlatantMode = false;
+        }
+
+        if (configVersion < 26) {
+            doubleStunWeb = false;
+            secondWebDelayMillis = DEFAULT_SECOND_WEB_DELAY_MILLIS;
+        }
+
+        if (configVersion < 27) {
+            // Existing Double Web users move to the conservative policy. Always
+            // remains available from the UI, but migration should stop waste.
+            doubleStunWebMode = doubleStunWeb ? DOUBLE_WEB_SMART : DOUBLE_WEB_OFF;
+            minimumWebReserve = DEFAULT_MINIMUM_WEB_RESERVE;
+        }
+
+        if (configVersion < 28) {
+            // Preserve the exact pre-compensation behavior for upgraded users. Latency
+            // compensation remains available as an explicit opt-in from its config page.
+            pingCompensationMode = PING_COMPENSATION_OFF;
+            manualPingMillis = DEFAULT_MANUAL_PING_MILLIS;
+            predictionLeadCapTicks = DEFAULT_PREDICTION_LEAD_CAP_TICKS;
+        }
+
+        if (configVersion < 29) {
+            // Old sliders represented a single target delay. Preserve that exact
+            // setting as a closed range; users can widen either end in the UI.
+            swapMinDelayMillis = swapDelayMillis;
+            swapMaxDelayMillis = swapDelayMillis;
+            firstAttackMinDelayMillis = firstAttackDelayMillis;
+            firstAttackMaxDelayMillis = firstAttackDelayMillis;
+            stunWebMinDelayMillis = stunWebDelayMillis;
+            stunWebMaxDelayMillis = stunWebDelayMillis;
+            secondWebMinDelayMillis = secondWebDelayMillis;
+            secondWebMaxDelayMillis = secondWebDelayMillis;
+            switchBackMinDelayMillis = switchBackDelayMillis;
+            switchBackMaxDelayMillis = switchBackDelayMillis;
+        }
+
+        if (configVersion < 30) {
+            // Latency compensation is opt-in. Disable it once for every existing config,
+            // including v29 configs that may have persisted Auto or Manual unexpectedly.
+            pingCompensationMode = PING_COMPENSATION_OFF;
         }
 
         configVersion = CURRENT_CONFIG_VERSION;
@@ -344,28 +510,92 @@ public final class ShieldHelperConfig {
             disableDistanceBlocks = roundToTenths(disableDistanceBlocks);
         }
 
-        swapDelayMillis = clampDelay(swapDelayMillis);
-        firstAttackDelayMillis = clampDelay(firstAttackDelayMillis);
-        stunningMinDelayMillis = clampDelay(stunningMinDelayMillis);
-        stunningMaxDelayMillis = clampDelay(stunningMaxDelayMillis);
-        stunWebDelayMillis = clampDelay(stunWebDelayMillis);
-        switchBackDelayMillis = clampDelay(switchBackDelayMillis);
+        swapMinDelayMillis = clampDelay(swapMinDelayMillis);
+        swapMaxDelayMillis = clampDelay(swapMaxDelayMillis);
+        firstAttackMinDelayMillis = clampDelay(firstAttackMinDelayMillis);
+        firstAttackMaxDelayMillis = clampDelay(firstAttackMaxDelayMillis);
+        stunningMinDelayMillis = clampDelay(
+                stunningMinDelayMillis,
+                MAX_STUN_DOUBLE_CLICK_DELAY_MILLIS
+        );
+        stunningMaxDelayMillis = clampDelay(
+                stunningMaxDelayMillis,
+                MAX_STUN_DOUBLE_CLICK_DELAY_MILLIS
+        );
+        stunWebMinDelayMillis = clampDelay(stunWebMinDelayMillis);
+        stunWebMaxDelayMillis = clampDelay(stunWebMaxDelayMillis);
+        secondWebMinDelayMillis = clampDelay(secondWebMinDelayMillis);
+        secondWebMaxDelayMillis = clampDelay(secondWebMaxDelayMillis);
+        switchBackMinDelayMillis = clampDelay(switchBackMinDelayMillis);
+        switchBackMaxDelayMillis = clampDelay(switchBackMaxDelayMillis);
+        minimumWebReserve = Math.max(0, Math.min(minimumWebReserve, MAXIMUM_WEB_RESERVE));
 
-        if (!blatantMode) {
-            firstAttackDelayMillis = Math.max(MIN_LEGIT_STEP_DELAY_MILLIS, firstAttackDelayMillis);
-            stunningMinDelayMillis = Math.max(MIN_LEGIT_STEP_DELAY_MILLIS, stunningMinDelayMillis);
-            stunningMaxDelayMillis = Math.max(MIN_LEGIT_STEP_DELAY_MILLIS, stunningMaxDelayMillis);
-            stunWebDelayMillis = Math.max(MIN_LEGIT_STEP_DELAY_MILLIS, stunWebDelayMillis);
-            switchBackDelayMillis = Math.max(MIN_LEGIT_STEP_DELAY_MILLIS, switchBackDelayMillis);
-        }
-
+        swapMaxDelayMillis = atLeastMinimum(swapMinDelayMillis, swapMaxDelayMillis);
+        firstAttackMaxDelayMillis = atLeastMinimum(
+                firstAttackMinDelayMillis,
+                firstAttackMaxDelayMillis
+        );
         if (stunningMaxDelayMillis < stunningMinDelayMillis) {
             stunningMaxDelayMillis = stunningMinDelayMillis;
+        }
+        stunWebMaxDelayMillis = atLeastMinimum(stunWebMinDelayMillis, stunWebMaxDelayMillis);
+        secondWebMaxDelayMillis = atLeastMinimum(
+                secondWebMinDelayMillis,
+                secondWebMaxDelayMillis
+        );
+        switchBackMaxDelayMillis = atLeastMinimum(
+                switchBackMinDelayMillis,
+                switchBackMaxDelayMillis
+        );
+
+        // Keep a useful value for older versions that only understand one slider.
+        swapDelayMillis = rangeMidpoint(swapMinDelayMillis, swapMaxDelayMillis);
+        firstAttackDelayMillis = rangeMidpoint(
+                firstAttackMinDelayMillis,
+                firstAttackMaxDelayMillis
+        );
+        stunWebDelayMillis = rangeMidpoint(stunWebMinDelayMillis, stunWebMaxDelayMillis);
+        secondWebDelayMillis = rangeMidpoint(secondWebMinDelayMillis, secondWebMaxDelayMillis);
+        switchBackDelayMillis = rangeMidpoint(
+                switchBackMinDelayMillis,
+                switchBackMaxDelayMillis
+        );
+
+        if (superBlatantMode) {
+            blatantMode = false;
+            stunning = true;
         }
 
         if (!stunning) {
             stunWeb = false;
         }
+
+        if (!stunWeb) {
+            doubleStunWebMode = DOUBLE_WEB_OFF;
+        }
+
+        if (!DOUBLE_WEB_OFF.equals(doubleStunWebMode)
+                && !DOUBLE_WEB_SMART.equals(doubleStunWebMode)
+                && !DOUBLE_WEB_ALWAYS.equals(doubleStunWebMode)) {
+            doubleStunWebMode = DOUBLE_WEB_OFF;
+        }
+        doubleStunWeb = isDoubleStunWebEnabled();
+
+        if (!PING_COMPENSATION_OFF.equals(pingCompensationMode)
+                && !PING_COMPENSATION_AUTO.equals(pingCompensationMode)
+                && !PING_COMPENSATION_MANUAL.equals(pingCompensationMode)) {
+            pingCompensationMode = PING_COMPENSATION_OFF;
+        }
+        manualPingMillis = clampStepped(
+                manualPingMillis,
+                MIN_MANUAL_PING_MILLIS,
+                MAX_MANUAL_PING_MILLIS,
+                MANUAL_PING_STEP_MILLIS
+        );
+        predictionLeadCapTicks = Math.max(
+                MIN_PREDICTION_LEAD_CAP_TICKS,
+                Math.min(predictionLeadCapTicks, MAX_PREDICTION_LEAD_CAP_TICKS)
+        );
 
         if (missPercentage < 0) {
             missPercentage = 0;
@@ -375,9 +605,27 @@ public final class ShieldHelperConfig {
     }
 
     private static int clampDelay(int delayMillis) {
-        int clampedDelay = Math.max(0, Math.min(delayMillis, MAX_DELAY_MILLIS));
-        return Math.min(MAX_DELAY_MILLIS,
+        return clampDelay(delayMillis, MAX_DELAY_MILLIS);
+    }
+
+    private static int clampDelay(int delayMillis, int maximumDelayMillis) {
+        int clampedDelay = Math.max(0, Math.min(delayMillis, maximumDelayMillis));
+        return Math.min(maximumDelayMillis,
                 ((clampedDelay + DELAY_STEP_MILLIS / 2) / DELAY_STEP_MILLIS) * DELAY_STEP_MILLIS);
+    }
+
+    private static int atLeastMinimum(int minimum, int maximum) {
+        return Math.max(minimum, maximum);
+    }
+
+    private static int rangeMidpoint(int minimum, int maximum) {
+        return clampDelay(minimum + (maximum - minimum) / 2);
+    }
+
+    private static int clampStepped(int value, int minimum, int maximum, int step) {
+        int clamped = Math.max(minimum, Math.min(value, maximum));
+        int steps = (clamped - minimum + step / 2) / step;
+        return Math.min(maximum, minimum + steps * step);
     }
 
     private static boolean isSupportedToggleKey(int keyCode) {

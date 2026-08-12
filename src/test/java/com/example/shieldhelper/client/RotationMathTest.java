@@ -1,6 +1,8 @@
 package com.example.shieldhelper.client;
 
 import net.minecraft.world.phys.Vec3;
+import net.minecraft.world.entity.player.Input;
+import net.minecraft.world.phys.Vec2;
 import org.junit.jupiter.api.Test;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -29,5 +31,85 @@ final class RotationMathTest {
         RotationMath.Rotation target = new RotationMath.Rotation(-179.9F, 10.0F);
         assertTrue(RotationMath.isLookingAt(179.9F, 10.1F, target, 0.25D));
         assertFalse(RotationMath.isLookingAt(179.0F, 10.1F, target, 0.25D));
+    }
+
+    @Test
+    void stepsTowardNearestYawRevolutionOnMouseSensitivityGrid() {
+        RotationMath.Rotation next = RotationMath.stepToward(
+                725.0F,
+                0.0F,
+                new RotationMath.Rotation(10.0F, 60.0F),
+                0.5D,
+                30.0F,
+                20.0F
+        );
+
+        assertTrue(next.yaw() > 720.0F);
+        assertTrue(Math.abs(next.yaw() - 725.0F) <= 30.1F);
+        assertTrue(Math.abs(next.pitch()) <= 20.1F);
+        double mouseStep = RotationMath.mouseStepDegrees(0.5D);
+        assertEquals(Math.rint((next.yaw() - 725.0F) / mouseStep),
+                (next.yaw() - 725.0F) / mouseStep, 0.001D);
+    }
+
+    @Test
+    void fullSnapReachesTargetInOneSensitivityQuantizedStep() {
+        RotationMath.Rotation target = new RotationMath.Rotation(-140.0F, 72.0F);
+        RotationMath.Rotation snapped = RotationMath.stepToward(
+                35.0F,
+                -40.0F,
+                target,
+                0.5D,
+                180.0F,
+                180.0F
+        );
+
+        assertTrue(RotationMath.isLookingAt(
+                snapped.yaw(),
+                snapped.pitch(),
+                target,
+                RotationMath.mouseStepDegrees(0.5D)
+        ));
+    }
+
+    @Test
+    void projectedPlacementStepUsesWrappedAndQuantizedFinalDelta() {
+        double wrappedStep = RotationMath.projectedFinalYawStep(
+                179.0F,
+                0.0F,
+                new RotationMath.Rotation(-179.0F, 0.0F),
+                0.5D,
+                30.0F,
+                20.0F,
+                0.75D
+        );
+        double longTurnFinalStep = RotationMath.projectedFinalYawStep(
+                0.0F,
+                0.0F,
+                new RotationMath.Rotation(75.0F, 0.0F),
+                0.5D,
+                30.0F,
+                20.0F,
+                0.75D
+        );
+
+        assertTrue(wrappedStep > 0.0D && wrappedStep < 3.0D);
+        assertTrue(longTurnFinalStep > 0.0D && longTurnFinalStep <= 30.0D);
+    }
+
+    @Test
+    void correctsSilentMovementTowardOriginalWorldDirection() {
+        Input forward = new Input(true, false, false, false, false, false, true);
+        RotationMath.CorrectedMovement corrected = RotationMath.correctMovement(
+                forward,
+                new Vec2(0.0F, 1.0F),
+                0.0F,
+                90.0F
+        );
+
+        assertTrue(corrected.input().left());
+        assertFalse(corrected.input().forward());
+        assertEquals(1.0F, corrected.moveVector().x, 0.0001F);
+        assertEquals(0.0F, corrected.moveVector().y, 0.0001F);
     }
 }

@@ -4,9 +4,13 @@
   "compatibilityLevel": "JAVA_25",
   "mixins": [],
   "client": [
+    "ClientCommonPacketListenerMixin",
+    "ClientInputAccessor",
+    "ClientPacketListenerPredictionMixin",
     "ClientPlayerInteractionManagerMixin",
     "LocalPlayerSilentRotationMixin",
     "LocalPlayerVanillaWebInteractionMixin",
+    "MinecraftUseItemMixin",
     "MultiPlayerGameModeSilentRotationMixin"
   ],
   "injectors": {

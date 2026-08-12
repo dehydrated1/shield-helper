@@ -1,11 +1,13 @@
 package com.example.shieldhelper.client;
 
 import com.example.shieldhelper.ShieldHelperMod;
+import com.example.shieldhelper.mixin.ClientInputAccessor;
 import net.fabricmc.api.EnvType;
 import net.fabricmc.api.Environment;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.player.LocalPlayer;
 import net.minecraft.world.entity.player.Input;
+import net.minecraft.world.phys.Vec2;
 
 import java.util.function.BooleanSupplier;
 
@@ -16,20 +18,32 @@ public final class VanillaWebInteraction {
     private VanillaWebInteraction() {
     }
 
-    public static boolean begin(Minecraft client, LocalPlayer player, Object holder, BooleanSupplier preparation,
-                                Runnable action, Runnable cancellation) {
+    public static boolean begin(Minecraft client, LocalPlayer player, Object holder,
+                                BooleanSupplier preparation, BooleanSupplier synchronization,
+                                BooleanSupplier eligibility, Runnable action, Runnable cancellation) {
         if (client == null || player == null || client.player != player || client.screen != null
                 || player.isPassenger() || client.getCameraEntity() != player
-                || holder == null || preparation == null || action == null || cancellation == null || pending != null) {
+                || holder == null || preparation == null || synchronization == null
+                || eligibility == null
+                || action == null || cancellation == null || pending != null) {
             return false;
         }
 
-        Pending next = new Pending(client, player, holder, preparation, action, cancellation);
+        Pending next = new Pending(
+                client,
+                player,
+                holder,
+                preparation,
+                synchronization,
+                eligibility,
+                action,
+                cancellation
+        );
         pending = next;
         return true;
     }
 
-    public static void prepareInput(LocalPlayer player) {
+    public static void prepareMovement(LocalPlayer player) {
         Pending current = pending;
         if (current == null || current.player != player) {
             return;
@@ -39,6 +53,17 @@ public final class VanillaWebInteraction {
             return;
         }
 
+        if (current.inputPrepared) {
+            restorePreparedInput(current);
+        }
+
+        Input input = player.input.keyPresses;
+        ClientInputAccessor inputAccessor = (ClientInputAccessor) player.input;
+        Vec2 moveVector = inputAccessor.shieldhelper$getMoveVector();
+        float visibleYaw = player.getYRot();
+        current.originalInput = input;
+        current.originalMoveVector = moveVector;
+        current.inputPrepared = true;
         try {
             if (!current.preparation.getAsBoolean()) {
                 cancel(current);
@@ -50,21 +75,68 @@ public final class VanillaWebInteraction {
             return;
         }
 
-        // This runs after vanilla refreshes KeyboardInput but before LocalPlayer compares it with
-        // lastSentInput, so vanilla owns the input packet and its synchronization cache.
-        Input input = player.input.keyPresses;
-        current.originalInput = input;
-        current.inputPrepared = true;
-        if (!input.shift()) {
-            player.input.keyPresses = new Input(
-                    input.forward(),
-                    input.backward(),
-                    input.left(),
-                    input.right(),
-                    input.jump(),
-                    true,
-                    input.sprint()
+        if (SilentRotation.ownedBy(current.holder)) {
+            RotationMath.CorrectedMovement corrected = RotationMath.correctMovement(
+                    input,
+                    moveVector,
+                    visibleYaw,
+                    SilentRotation.targetYaw(current.holder)
             );
+            input = corrected.input();
+            moveVector = corrected.moveVector();
+        }
+
+        player.input.keyPresses = input;
+        inputAccessor.shieldhelper$setMoveVector(moveVector);
+    }
+
+    public static void beforeMovementPacket(LocalPlayer player) {
+        Pending current = pending;
+        if (current == null || current.player != player || !current.actionReady) {
+            return;
+        }
+
+        if (!hasVanillaSyncContext(current) || !movementSynchronized(player)) {
+            current.actionReady = false;
+            return;
+        }
+
+        try {
+            if (!current.synchronization.getAsBoolean()) {
+                current.actionReady = false;
+                return;
+            }
+            if (!current.eligibility.getAsBoolean()) {
+                return;
+            }
+            current.action.run();
+        } catch (RuntimeException exception) {
+            cancel(current);
+            ShieldHelperMod.LOGGER.warn("Shield Helper vanilla web interaction failed.", exception);
+            return;
+        }
+        clear(current);
+    }
+
+    public static void afterMovementPacket(LocalPlayer player) {
+        Pending current = pending;
+        if (current == null || current.player != player || !current.inputPrepared) {
+            return;
+        }
+        if (!hasVanillaSyncContext(current) || !movementSynchronized(player)) {
+            current.actionReady = false;
+            return;
+        }
+
+        try {
+            // 1.21.2+ sends CLIENT_TICK_END immediately after the movement phase.
+            // Sending placement, swing, or slot packets here violates vanilla's
+            // movement -> tick-end order. Only arm the action; the next tick's
+            // beforeMovementPacket hook performs it with the synchronized rotation.
+            current.actionReady = current.synchronization.getAsBoolean();
+        } catch (RuntimeException exception) {
+            cancel(current);
+            ShieldHelperMod.LOGGER.warn("Shield Helper failed to arm post-movement web input.", exception);
         }
     }
 
@@ -79,20 +151,20 @@ public final class VanillaWebInteraction {
             return;
         }
 
-        boolean inputSynchronized = current.inputPrepared
-                && player.connection != null
-                && player.connection.hasClientLoaded()
-                && player.getLastSentInput() != null
-                && player.getLastSentInput().shift();
-        if (!inputSynchronized) {
+        if (!current.inputPrepared) {
             return;
         }
 
-        // LocalPlayer has now sent both input and position/rotation through its normal tick path.
         try {
-            current.action.run();
+            // The action runs on the following tick, after vanilla sends this prepared
+            // input but before it sends the following movement packet.
+            current.actionReady = movementSynchronized(player)
+                    && current.synchronization.getAsBoolean();
+        } catch (RuntimeException exception) {
+            cancel(current);
+            ShieldHelperMod.LOGGER.warn("Shield Helper failed to validate vanilla web input.", exception);
         } finally {
-            clear(current);
+            restorePreparedInput(current);
         }
     }
 
@@ -101,6 +173,18 @@ public final class VanillaWebInteraction {
         if (current != null && current.holder == holder) {
             clear(current);
         }
+    }
+
+    public static void invalidateReady(Object holder) {
+        Pending current = pending;
+        if (current != null && current.holder == holder) {
+            current.actionReady = false;
+        }
+    }
+
+    public static boolean actionReady(Object holder) {
+        Pending current = pending;
+        return current != null && current.holder == holder && current.actionReady;
     }
 
     public static void cancel() {
@@ -132,6 +216,24 @@ public final class VanillaWebInteraction {
                 && current.client.getCameraEntity() == current.player;
     }
 
+    private static boolean movementSynchronized(LocalPlayer player) {
+        return player.connection != null
+                && player.connection.hasClientLoaded()
+                && player.getLastSentInput() != null;
+    }
+
+    private static void restorePreparedInput(Pending current) {
+        if (current.originalInput != null && current.player.input != null) {
+            current.player.input.keyPresses = current.originalInput;
+        }
+        if (current.originalMoveVector != null && current.player.input != null) {
+            ((ClientInputAccessor) current.player.input).shieldhelper$setMoveVector(current.originalMoveVector);
+        }
+        current.originalInput = null;
+        current.originalMoveVector = null;
+        current.inputPrepared = false;
+    }
+
     private static void clear(Pending expected) {
         if (pending != expected) {
             return;
@@ -139,9 +241,7 @@ public final class VanillaWebInteraction {
 
         pending = null;
         SilentRotation.stop(expected.holder);
-        if (expected.originalInput != null && expected.player.input != null) {
-            expected.player.input.keyPresses = expected.originalInput;
-        }
+        restorePreparedInput(expected);
     }
 
     private static final class Pending {
@@ -149,17 +249,24 @@ public final class VanillaWebInteraction {
         private final LocalPlayer player;
         private final Object holder;
         private final BooleanSupplier preparation;
+        private final BooleanSupplier synchronization;
+        private final BooleanSupplier eligibility;
         private final Runnable action;
         private final Runnable cancellation;
         private Input originalInput;
+        private Vec2 originalMoveVector;
         private boolean inputPrepared;
+        private boolean actionReady;
 
-        private Pending(Minecraft client, LocalPlayer player, Object holder, BooleanSupplier preparation,
-                        Runnable action, Runnable cancellation) {
+        private Pending(Minecraft client, LocalPlayer player, Object holder,
+                        BooleanSupplier preparation, BooleanSupplier synchronization,
+                        BooleanSupplier eligibility, Runnable action, Runnable cancellation) {
             this.client = client;
             this.player = player;
             this.holder = holder;
             this.preparation = preparation;
+            this.synchronization = synchronization;
+            this.eligibility = eligibility;
             this.action = action;
             this.cancellation = cancellation;
         }

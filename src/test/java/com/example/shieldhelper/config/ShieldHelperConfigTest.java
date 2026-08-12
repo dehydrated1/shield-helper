@@ -88,39 +88,391 @@ final class ShieldHelperConfigTest {
     void delayValuesAreClampedAndQuantizedToUiSteps() {
         ShieldHelperConfig config = new ShieldHelperConfig();
         config.blatantMode = true;
-        config.swapDelayMillis = 52;
-        config.firstAttackDelayMillis = 3;
+        config.swapMinDelayMillis = 52;
+        config.swapMaxDelayMillis = 104;
+        config.firstAttackMinDelayMillis = 3;
+        config.firstAttackMaxDelayMillis = 249;
         config.stunningMinDelayMillis = 2;
         config.stunningMaxDelayMillis = 249;
-        config.stunWebDelayMillis = 251;
-        config.switchBackDelayMillis = -1;
+        config.stunWebMinDelayMillis = 101;
+        config.stunWebMaxDelayMillis = 251;
+        config.secondWebMinDelayMillis = 2;
+        config.secondWebMaxDelayMillis = 249;
+        config.switchBackMinDelayMillis = -1;
+        config.switchBackMaxDelayMillis = 52;
+
+        config.clamp();
+
+        assertEquals(50, config.swapMinDelayMillis);
+        assertEquals(105, config.swapMaxDelayMillis);
+        assertEquals(5, config.firstAttackMinDelayMillis);
+        assertEquals(250, config.firstAttackMaxDelayMillis);
+        assertEquals(0, config.stunningMinDelayMillis);
+        assertEquals(ShieldHelperConfig.MAX_STUN_DOUBLE_CLICK_DELAY_MILLIS,
+                config.stunningMaxDelayMillis);
+        assertEquals(100, config.stunWebMinDelayMillis);
+        assertEquals(250, config.stunWebMaxDelayMillis);
+        assertEquals(0, config.secondWebMinDelayMillis);
+        assertEquals(250, config.secondWebMaxDelayMillis);
+        assertEquals(0, config.switchBackMinDelayMillis);
+        assertEquals(50, config.switchBackMaxDelayMillis);
+    }
+
+    @Test
+    void normalModeKeepsEveryDelaySliderFree() {
+        ShieldHelperConfig config = new ShieldHelperConfig();
+        config.blatantMode = false;
+        config.swapMinDelayMillis = 0;
+        config.swapMaxDelayMillis = 0;
+        config.firstAttackMinDelayMillis = 0;
+        config.firstAttackMaxDelayMillis = 0;
+        config.stunningMinDelayMillis = 0;
+        config.stunningMaxDelayMillis = 0;
+        config.stunWebMinDelayMillis = 0;
+        config.stunWebMaxDelayMillis = 0;
+        config.secondWebMinDelayMillis = 0;
+        config.secondWebMaxDelayMillis = 0;
+        config.switchBackMinDelayMillis = 0;
+        config.switchBackMaxDelayMillis = 0;
+
+        config.clamp();
+
+        assertEquals(0, config.swapMinDelayMillis);
+        assertEquals(0, config.swapMaxDelayMillis);
+        assertEquals(0, config.firstAttackMinDelayMillis);
+        assertEquals(0, config.firstAttackMaxDelayMillis);
+        assertEquals(0, config.stunningMinDelayMillis);
+        assertEquals(0, config.stunningMaxDelayMillis);
+        assertEquals(0, config.stunWebMinDelayMillis);
+        assertEquals(0, config.stunWebMaxDelayMillis);
+        assertEquals(0, config.secondWebMinDelayMillis);
+        assertEquals(0, config.secondWebMaxDelayMillis);
+        assertEquals(0, config.switchBackMinDelayMillis);
+        assertEquals(0, config.switchBackMaxDelayMillis);
+    }
+
+    @Test
+    void malformedDelayRangesCollapseAtTheirMinimum() {
+        ShieldHelperConfig config = new ShieldHelperConfig();
+        config.swapMinDelayMillis = 150;
+        config.swapMaxDelayMillis = 25;
+        config.stunWebMinDelayMillis = 200;
+        config.stunWebMaxDelayMillis = 50;
+
+        config.clamp();
+
+        assertEquals(150, config.swapMinDelayMillis);
+        assertEquals(150, config.swapMaxDelayMillis);
+        assertEquals(200, config.stunWebMinDelayMillis);
+        assertEquals(200, config.stunWebMaxDelayMillis);
+    }
+
+    @Test
+    void stunDoubleClickRangeCannotExceedFiftyMilliseconds() {
+        ShieldHelperConfig config = new ShieldHelperConfig();
+        config.stunningMinDelayMillis = 75;
+        config.stunningMaxDelayMillis = 250;
+
+        config.clamp();
+
+        assertEquals(50, config.stunningMinDelayMillis);
+        assertEquals(50, config.stunningMaxDelayMillis);
+    }
+
+    @Test
+    void doubleWebDependsOnStunWebAndKeepsItsDelayFree() {
+        ShieldHelperConfig config = new ShieldHelperConfig();
+        config.stunning = true;
+        config.stunWeb = true;
+        config.doubleStunWebMode = ShieldHelperConfig.DOUBLE_WEB_SMART;
+        config.secondWebMinDelayMillis = 2;
+        config.secondWebMaxDelayMillis = 249;
+
+        config.clamp();
+
+        assertTrue(config.isSmartDoubleWeb());
+        assertTrue(config.doubleStunWeb);
+        assertEquals(0, config.secondWebMinDelayMillis);
+        assertEquals(250, config.secondWebMaxDelayMillis);
+
+        config.stunWeb = false;
+        config.clamp();
+
+        assertEquals(ShieldHelperConfig.DOUBLE_WEB_OFF, config.doubleStunWebMode);
+        assertFalse(config.doubleStunWeb);
+    }
+
+    @Test
+    void versionTwentySixMigratesEnabledDoubleWebToSmart() {
+        ShieldHelperConfig config = new ShieldHelperConfig();
+        config.configVersion = 26;
+        config.doubleStunWeb = true;
+        config.secondWebDelayMillis = 175;
+        config.minimumWebReserve = 16;
+
+        config.migrate();
+
+        assertEquals(30, config.configVersion);
+        assertEquals(ShieldHelperConfig.DOUBLE_WEB_SMART, config.doubleStunWebMode);
+        assertTrue(config.doubleStunWeb);
+        assertEquals(175, config.secondWebMinDelayMillis);
+        assertEquals(175, config.secondWebMaxDelayMillis);
+        assertEquals(2, config.minimumWebReserve);
+        assertEquals(ShieldHelperConfig.PING_COMPENSATION_OFF, config.pingCompensationMode);
+    }
+
+    @Test
+    void doubleWebModeCyclesOffSmartAlwaysAndBackOff() {
+        ShieldHelperConfig config = new ShieldHelperConfig();
+        config.stunning = true;
+        config.stunWeb = true;
+
+        config.cycleDoubleWebMode();
+        assertEquals(ShieldHelperConfig.DOUBLE_WEB_SMART, config.doubleStunWebMode);
+        assertTrue(config.doubleStunWeb);
+
+        config.cycleDoubleWebMode();
+        assertEquals(ShieldHelperConfig.DOUBLE_WEB_ALWAYS, config.doubleStunWebMode);
+        assertTrue(config.doubleStunWeb);
+
+        config.cycleDoubleWebMode();
+        assertEquals(ShieldHelperConfig.DOUBLE_WEB_OFF, config.doubleStunWebMode);
+        assertFalse(config.doubleStunWeb);
+    }
+
+    @Test
+    void invalidDoubleWebModeAndReserveAreClamped() {
+        ShieldHelperConfig config = new ShieldHelperConfig();
+        config.stunning = true;
+        config.stunWeb = true;
+        config.doubleStunWebMode = "invalid";
+        config.minimumWebReserve = 17;
+
+        config.clamp();
+
+        assertEquals(ShieldHelperConfig.DOUBLE_WEB_OFF, config.doubleStunWebMode);
+        assertFalse(config.doubleStunWeb);
+        assertEquals(ShieldHelperConfig.MAXIMUM_WEB_RESERVE, config.minimumWebReserve);
+
+        config.minimumWebReserve = -1;
+        config.clamp();
+        assertEquals(0, config.minimumWebReserve);
+    }
+
+    @Test
+    void superBlatantModeForcesStunningAndIsExclusiveWithBlatantMode() {
+        ShieldHelperConfig config = new ShieldHelperConfig();
+        config.stunning = false;
+        config.blatantMode = true;
+
+        config.cycleSuperBlatantMode();
+
+        assertTrue(config.superBlatantMode);
+        assertTrue(config.stunning);
+        assertFalse(config.blatantMode);
+
+        config.cycleBlatantMode();
+
+        assertTrue(config.blatantMode);
+        assertFalse(config.superBlatantMode);
+
+        config.superBlatantMode = true;
+        config.blatantMode = true;
+        config.stunning = false;
+        config.stunWeb = true;
+        config.doubleStunWebMode = ShieldHelperConfig.DOUBLE_WEB_SMART;
+        config.clamp();
+
+        assertTrue(config.superBlatantMode);
+        assertFalse(config.blatantMode);
+        assertTrue(config.stunning);
+        assertTrue(config.stunWeb);
+        assertEquals(ShieldHelperConfig.DOUBLE_WEB_SMART, config.doubleStunWebMode);
+        assertTrue(config.doubleStunWeb);
+
+        config.reset();
+        assertFalse(config.superBlatantMode);
+        assertFalse(config.doubleStunWeb);
+        assertEquals(ShieldHelperConfig.DOUBLE_WEB_OFF, config.doubleStunWebMode);
+        assertEquals(2, config.minimumWebReserve);
+        assertEquals(0, config.secondWebMinDelayMillis);
+        assertEquals(0, config.secondWebMaxDelayMillis);
+    }
+
+    @Test
+    void newAndResetConfigsDefaultToDisabledPingCompensation() {
+        ShieldHelperConfig config = new ShieldHelperConfig();
+
+        assertEquals(ShieldHelperConfig.PING_COMPENSATION_OFF, config.pingCompensationMode);
+        assertEquals(ShieldHelperConfig.DEFAULT_MANUAL_PING_MILLIS, config.manualPingMillis);
+        assertEquals(ShieldHelperConfig.DEFAULT_PREDICTION_LEAD_CAP_TICKS, config.predictionLeadCapTicks);
+
+        config.pingCompensationMode = ShieldHelperConfig.PING_COMPENSATION_MANUAL;
+        config.manualPingMillis = ShieldHelperConfig.MAX_MANUAL_PING_MILLIS;
+        config.predictionLeadCapTicks = ShieldHelperConfig.MAX_PREDICTION_LEAD_CAP_TICKS;
+        config.reset();
+
+        assertEquals(ShieldHelperConfig.PING_COMPENSATION_OFF, config.pingCompensationMode);
+        assertEquals(ShieldHelperConfig.DEFAULT_MANUAL_PING_MILLIS, config.manualPingMillis);
+        assertEquals(ShieldHelperConfig.DEFAULT_PREDICTION_LEAD_CAP_TICKS, config.predictionLeadCapTicks);
+    }
+
+    @Test
+    void versionTwentySevenMigrationPreservesOldLatencyBehavior() {
+        ShieldHelperConfig config = new ShieldHelperConfig();
+        config.configVersion = 27;
+        config.pingCompensationMode = ShieldHelperConfig.PING_COMPENSATION_MANUAL;
+        config.manualPingMillis = 400;
+        config.predictionLeadCapTicks = 6;
+
+        config.migrate();
+
+        assertEquals(30, config.configVersion);
+        assertEquals(ShieldHelperConfig.PING_COMPENSATION_OFF, config.pingCompensationMode);
+        assertEquals(ShieldHelperConfig.DEFAULT_MANUAL_PING_MILLIS, config.manualPingMillis);
+        assertEquals(ShieldHelperConfig.DEFAULT_PREDICTION_LEAD_CAP_TICKS, config.predictionLeadCapTicks);
+    }
+
+    @Test
+    void versionTwentyEightMigratesEachFixedDelayToAClosedRange() {
+        ShieldHelperConfig config = new ShieldHelperConfig();
+        config.configVersion = 28;
+        config.swapDelayMillis = 15;
+        config.firstAttackDelayMillis = 65;
+        config.stunningMinDelayMillis = 35;
+        config.stunningMaxDelayMillis = 90;
+        config.stunWebDelayMillis = 115;
+        config.secondWebDelayMillis = 25;
+        config.switchBackDelayMillis = 70;
+
+        config.migrate();
+
+        assertEquals(30, config.configVersion);
+        assertEquals(15, config.swapMinDelayMillis);
+        assertEquals(15, config.swapMaxDelayMillis);
+        assertEquals(65, config.firstAttackMinDelayMillis);
+        assertEquals(65, config.firstAttackMaxDelayMillis);
+        assertEquals(35, config.stunningMinDelayMillis);
+        assertEquals(90, config.stunningMaxDelayMillis);
+        assertEquals(115, config.stunWebMinDelayMillis);
+        assertEquals(115, config.stunWebMaxDelayMillis);
+        assertEquals(25, config.secondWebMinDelayMillis);
+        assertEquals(25, config.secondWebMaxDelayMillis);
+        assertEquals(70, config.switchBackMinDelayMillis);
+        assertEquals(70, config.switchBackMaxDelayMillis);
+    }
+
+    @Test
+    void versionTwentyNineMigrationDisablesAutomaticAndManualPingCompensation() {
+        for (String oldMode : new String[]{
+                ShieldHelperConfig.PING_COMPENSATION_AUTO,
+                ShieldHelperConfig.PING_COMPENSATION_MANUAL
+        }) {
+            ShieldHelperConfig config = new ShieldHelperConfig();
+            config.configVersion = 29;
+            config.pingCompensationMode = oldMode;
+            config.manualPingMillis = 400;
+            config.predictionLeadCapTicks = 6;
+
+            config.migrate();
+
+            assertEquals(30, config.configVersion);
+            assertEquals(ShieldHelperConfig.PING_COMPENSATION_OFF, config.pingCompensationMode);
+            assertEquals(400, config.manualPingMillis);
+            assertEquals(6, config.predictionLeadCapTicks);
+        }
+    }
+
+    @Test
+    void versionThirtyPreservesExplicitPingCompensationOptIn() {
+        ShieldHelperConfig config = new ShieldHelperConfig();
+        config.configVersion = 30;
+        config.pingCompensationMode = ShieldHelperConfig.PING_COMPENSATION_MANUAL;
+
+        config.migrate();
+
+        assertEquals(30, config.configVersion);
+        assertEquals(ShieldHelperConfig.PING_COMPENSATION_MANUAL, config.pingCompensationMode);
+    }
+
+    @Test
+    void rangeMidpointsRemainAvailableToOlderConfigVersions() {
+        ShieldHelperConfig config = new ShieldHelperConfig();
+        config.swapMinDelayMillis = 20;
+        config.swapMaxDelayMillis = 80;
+        config.firstAttackMinDelayMillis = 40;
+        config.firstAttackMaxDelayMillis = 70;
+        config.stunWebMinDelayMillis = 80;
+        config.stunWebMaxDelayMillis = 140;
+        config.secondWebMinDelayMillis = 10;
+        config.secondWebMaxDelayMillis = 30;
+        config.switchBackMinDelayMillis = 30;
+        config.switchBackMaxDelayMillis = 90;
 
         config.clamp();
 
         assertEquals(50, config.swapDelayMillis);
-        assertEquals(5, config.firstAttackDelayMillis);
-        assertEquals(0, config.stunningMinDelayMillis);
-        assertEquals(250, config.stunningMaxDelayMillis);
-        assertEquals(250, config.stunWebDelayMillis);
-        assertEquals(0, config.switchBackDelayMillis);
+        assertEquals(55, config.firstAttackDelayMillis);
+        assertEquals(110, config.stunWebDelayMillis);
+        assertEquals(20, config.secondWebDelayMillis);
+        assertEquals(60, config.switchBackDelayMillis);
     }
 
     @Test
-    void normalModeEnforcesOneTickBetweenAutomatedInteractionSteps() {
+    void pingCompensationCyclesOffAutoManualAndBackOff() {
         ShieldHelperConfig config = new ShieldHelperConfig();
-        config.blatantMode = false;
-        config.firstAttackDelayMillis = 0;
-        config.stunningMinDelayMillis = 0;
-        config.stunningMaxDelayMillis = 0;
-        config.stunWebDelayMillis = 0;
-        config.switchBackDelayMillis = 0;
+        config.pingCompensationMode = ShieldHelperConfig.PING_COMPENSATION_OFF;
+
+        config.cyclePingCompensationMode();
+        assertEquals(ShieldHelperConfig.PING_COMPENSATION_AUTO, config.pingCompensationMode);
+        assertTrue(config.isPingCompensationEnabled());
+        assertFalse(config.isManualPingCompensation());
+
+        config.cyclePingCompensationMode();
+        assertEquals(ShieldHelperConfig.PING_COMPENSATION_MANUAL, config.pingCompensationMode);
+        assertTrue(config.isManualPingCompensation());
+
+        config.cyclePingCompensationMode();
+        assertEquals(ShieldHelperConfig.PING_COMPENSATION_OFF, config.pingCompensationMode);
+        assertFalse(config.isPingCompensationEnabled());
+    }
+
+    @Test
+    void pingSettingsAreValidatedQuantizedAndBounded() {
+        ShieldHelperConfig config = new ShieldHelperConfig();
+        config.pingCompensationMode = "invalid";
+        config.manualPingMillis = 64;
+        config.predictionLeadCapTicks = 99;
 
         config.clamp();
 
-        assertEquals(ShieldHelperConfig.MIN_LEGIT_STEP_DELAY_MILLIS, config.firstAttackDelayMillis);
-        assertEquals(ShieldHelperConfig.MIN_LEGIT_STEP_DELAY_MILLIS, config.stunningMinDelayMillis);
-        assertEquals(ShieldHelperConfig.MIN_LEGIT_STEP_DELAY_MILLIS, config.stunningMaxDelayMillis);
-        assertEquals(ShieldHelperConfig.MIN_LEGIT_STEP_DELAY_MILLIS, config.stunWebDelayMillis);
-        assertEquals(ShieldHelperConfig.MIN_LEGIT_STEP_DELAY_MILLIS, config.switchBackDelayMillis);
+        assertEquals(ShieldHelperConfig.PING_COMPENSATION_OFF, config.pingCompensationMode);
+        assertEquals(75, config.manualPingMillis);
+        assertEquals(ShieldHelperConfig.MAX_PREDICTION_LEAD_CAP_TICKS, config.predictionLeadCapTicks);
+
+        config.manualPingMillis = Integer.MAX_VALUE;
+        config.predictionLeadCapTicks = Integer.MIN_VALUE;
+        config.clamp();
+
+        assertEquals(ShieldHelperConfig.MAX_MANUAL_PING_MILLIS, config.manualPingMillis);
+        assertEquals(ShieldHelperConfig.MIN_PREDICTION_LEAD_CAP_TICKS, config.predictionLeadCapTicks);
+    }
+
+    @Test
+    void effectiveCompensationPingUsesSelectedModeAndSafeBounds() {
+        ShieldHelperConfig config = new ShieldHelperConfig();
+        config.pingCompensationMode = ShieldHelperConfig.PING_COMPENSATION_OFF;
+        assertEquals(0, config.compensationPingMillis(275));
+
+        config.pingCompensationMode = ShieldHelperConfig.PING_COMPENSATION_AUTO;
+        assertEquals(0, config.compensationPingMillis(-1));
+        assertEquals(275, config.compensationPingMillis(275));
+        assertEquals(ShieldHelperConfig.MAX_MANUAL_PING_MILLIS, config.compensationPingMillis(900));
+
+        config.pingCompensationMode = ShieldHelperConfig.PING_COMPENSATION_MANUAL;
+        config.manualPingMillis = 289;
+        assertEquals(300, config.compensationPingMillis(20));
+        config.manualPingMillis = Integer.MAX_VALUE;
+        assertEquals(ShieldHelperConfig.MAX_MANUAL_PING_MILLIS, config.compensationPingMillis(20));
     }
 }

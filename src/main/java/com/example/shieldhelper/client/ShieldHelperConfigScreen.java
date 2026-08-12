@@ -21,6 +21,7 @@ public final class ShieldHelperConfigScreen extends Screen {
     private static final int PAGE_GENERAL = 0;
     private static final int PAGE_CONTROLS = 1;
     private static final int PAGE_DELAYS = 2;
+    private static final int PAGE_LATENCY = 3;
     private static final int CONTROL_WIDTH = 220;
     // Rows are 18px (not 20) so the General page's maximum of 8 option rows plus the tab row and
     // the Done/Reset row all fit above the 240px minimum GUI-scaled height without overlapping.
@@ -35,6 +36,7 @@ public final class ShieldHelperConfigScreen extends Screen {
     private Button generalPageButton;
     private Button controlsPageButton;
     private Button delaysPageButton;
+    private Button latencyPageButton;
 
     private Button enabledButton;
     private Button hotkeyToggleButton;
@@ -49,13 +51,14 @@ public final class ShieldHelperConfigScreen extends Screen {
     private Button switchBackButton;
     private Button stunningButton;
     private Button stunWebButton;
+    private Button doubleStunWebButton;
     private Button cooldownRequirementButton;
     private Button attackStrengthButton;
     private Button triggerCooldownButton;
     private Button blatantModeButton;
+    private Button superBlatantModeButton;
     private Button missPercentageButton;
-    private DelaySliderButton stunningMinDelaySlider;
-    private DelaySliderButton stunningMaxDelaySlider;
+    private Button pingCompensationButton;
 
     public ShieldHelperConfigScreen(Screen parent) {
         super(Component.translatable("shield-helper.config.title"));
@@ -74,7 +77,7 @@ public final class ShieldHelperConfigScreen extends Screen {
 
         int x = (this.width - CONTROL_WIDTH) / 2;
         int tabY = 40;
-        int tabWidth = (CONTROL_WIDTH - 12) / 3;
+        int tabWidth = (CONTROL_WIDTH - 18) / 4;
 
         generalPageButton = addRenderableWidget(Button.builder(generalPageText(), button -> {
             page = PAGE_GENERAL;
@@ -91,8 +94,15 @@ public final class ShieldHelperConfigScreen extends Screen {
             buildWidgets();
         }).bounds(x + (tabWidth + 6) * 2, tabY, tabWidth, CONTROL_HEIGHT).build());
 
+        latencyPageButton = addRenderableWidget(Button.builder(latencyPageText(), button -> {
+            page = PAGE_LATENCY;
+            buildWidgets();
+        }).bounds(x + (tabWidth + 6) * 3, tabY, tabWidth, CONTROL_HEIGHT).build());
+
         int y = tabY + CONTROL_SPACING + 4;
-        if (page == PAGE_DELAYS) {
+        if (page == PAGE_LATENCY) {
+            addLatencyControls(x, y);
+        } else if (page == PAGE_DELAYS) {
             addDelayControls(x, y);
         } else if (page == PAGE_CONTROLS) {
             addControlControls(x, y);
@@ -115,6 +125,7 @@ public final class ShieldHelperConfigScreen extends Screen {
         generalPageButton = null;
         controlsPageButton = null;
         delaysPageButton = null;
+        latencyPageButton = null;
         enabledButton = null;
         hotkeyToggleButton = null;
         statusNotificationsButton = null;
@@ -127,13 +138,14 @@ public final class ShieldHelperConfigScreen extends Screen {
         switchBackButton = null;
         stunningButton = null;
         stunWebButton = null;
+        doubleStunWebButton = null;
         cooldownRequirementButton = null;
         attackStrengthButton = null;
         triggerCooldownButton = null;
         blatantModeButton = null;
+        superBlatantModeButton = null;
         missPercentageButton = null;
-        stunningMinDelaySlider = null;
-        stunningMaxDelaySlider = null;
+        pingCompensationButton = null;
     }
 
     private void addGeneralControls(int x, int y) {
@@ -154,6 +166,7 @@ public final class ShieldHelperConfigScreen extends Screen {
             ShieldHelperConfig.save();
             buildWidgets();
         }).bounds(x, y + CONTROL_SPACING * offset, CONTROL_WIDTH, CONTROL_HEIGHT).build());
+        stunningButton.active = !config.superBlatantMode;
         offset++;
 
         if (config.stunning) {
@@ -207,6 +220,13 @@ public final class ShieldHelperConfigScreen extends Screen {
             config.enabled = !config.enabled;
             ShieldHelperConfig.save();
             updateButtonLabels();
+        }).bounds(x, y + CONTROL_SPACING * offset, CONTROL_WIDTH, CONTROL_HEIGHT).build());
+        offset++;
+
+        superBlatantModeButton = addRenderableWidget(Button.builder(superBlatantModeText(), button -> {
+            config.cycleSuperBlatantMode();
+            ShieldHelperConfig.save();
+            buildWidgets();
         }).bounds(x, y + CONTROL_SPACING * offset, CONTROL_WIDTH, CONTROL_HEIGHT).build());
         offset++;
 
@@ -267,40 +287,138 @@ public final class ShieldHelperConfigScreen extends Screen {
     }
 
     private void addDelayControls(int x, int y) {
-        addRenderableWidget(new DelaySliderButton(x, y, "shield-helper.config.swap_delay",
-                () -> config.swapDelayMillis, value -> config.swapDelayMillis = value));
+        addDelayRangeControls(x, y,
+                "shield-helper.config.swap_delay.min", "shield-helper.config.swap_delay.max",
+                () -> config.swapMinDelayMillis, value -> config.swapMinDelayMillis = value,
+                () -> config.swapMaxDelayMillis, value -> config.swapMaxDelayMillis = value);
 
-        addRenderableWidget(new DelaySliderButton(x, y + CONTROL_SPACING, "shield-helper.config.first_attack_delay",
-                () -> config.firstAttackDelayMillis, value -> config.firstAttackDelayMillis = value));
+        addDelayRangeControls(x, y + CONTROL_SPACING,
+                "shield-helper.config.first_attack_delay.min", "shield-helper.config.first_attack_delay.max",
+                () -> config.firstAttackMinDelayMillis, value -> config.firstAttackMinDelayMillis = value,
+                () -> config.firstAttackMaxDelayMillis, value -> config.firstAttackMaxDelayMillis = value);
 
-        stunningMinDelaySlider = addRenderableWidget(new DelaySliderButton(x, y + CONTROL_SPACING * 2, "shield-helper.config.stunning_min_delay",
-                () -> config.stunningMinDelayMillis, value -> {
-            config.stunningMinDelayMillis = value;
-            if (config.stunningMaxDelayMillis < value) {
-                config.stunningMaxDelayMillis = value;
-                if (stunningMaxDelaySlider != null) {
-                    stunningMaxDelaySlider.syncFromGetter();
+        addDelayRangeControls(
+                x,
+                y + CONTROL_SPACING * 2,
+                ShieldHelperConfig.MAX_STUN_DOUBLE_CLICK_DELAY_MILLIS,
+                "shield-helper.config.stunning_delay.min", "shield-helper.config.stunning_delay.max",
+                () -> config.stunningMinDelayMillis, value -> config.stunningMinDelayMillis = value,
+                () -> config.stunningMaxDelayMillis, value -> config.stunningMaxDelayMillis = value);
+
+        DelaySliderButton[] stunWebDelaySliders = addDelayRangeControls(x, y + CONTROL_SPACING * 3,
+                "shield-helper.config.stun_web_delay.min", "shield-helper.config.stun_web_delay.max",
+                () -> config.stunWebMinDelayMillis, value -> config.stunWebMinDelayMillis = value,
+                () -> config.stunWebMaxDelayMillis, value -> config.stunWebMaxDelayMillis = value);
+        setDelayRangeActive(stunWebDelaySliders, config.stunning && config.stunWeb);
+
+        int offset = 4;
+        if (config.stunning && config.stunWeb) {
+            doubleStunWebButton = addRenderableWidget(Button.builder(doubleStunWebText(), button -> {
+                config.cycleDoubleWebMode();
+                ShieldHelperConfig.save();
+                buildWidgets();
+            }).bounds(x, y + CONTROL_SPACING * offset, CONTROL_WIDTH, CONTROL_HEIGHT).build());
+            offset++;
+
+            DelaySliderButton[] secondWebDelaySliders = addDelayRangeControls(
+                    x, y + CONTROL_SPACING * offset,
+                    "shield-helper.config.second_web_delay.min", "shield-helper.config.second_web_delay.max",
+                    () -> config.secondWebMinDelayMillis, value -> config.secondWebMinDelayMillis = value,
+                    () -> config.secondWebMaxDelayMillis, value -> config.secondWebMaxDelayMillis = value);
+            setDelayRangeActive(secondWebDelaySliders, config.isDoubleStunWebEnabled());
+            offset++;
+
+            WebReserveSliderButton webReserveSlider = addRenderableWidget(
+                    new WebReserveSliderButton(x, y + CONTROL_SPACING * offset, CONTROL_WIDTH)
+            );
+            webReserveSlider.active = config.isSmartDoubleWeb();
+            offset++;
+        }
+
+        addDelayRangeControls(x, y + CONTROL_SPACING * offset,
+                "shield-helper.config.switch_back_delay.min", "shield-helper.config.switch_back_delay.max",
+                () -> config.switchBackMinDelayMillis, value -> config.switchBackMinDelayMillis = value,
+                () -> config.switchBackMaxDelayMillis, value -> config.switchBackMaxDelayMillis = value);
+    }
+
+    private DelaySliderButton[] addDelayRangeControls(int x, int y, String minTranslationKey,
+                                                       String maxTranslationKey, IntSupplier minGetter,
+                                                       IntConsumer minSetter, IntSupplier maxGetter,
+                                                       IntConsumer maxSetter) {
+        return addDelayRangeControls(
+                x, y, ShieldHelperConfig.MAX_DELAY_MILLIS,
+                minTranslationKey, maxTranslationKey,
+                minGetter, minSetter, maxGetter, maxSetter
+        );
+    }
+
+    private DelaySliderButton[] addDelayRangeControls(int x, int y, int maximumDelayMillis,
+                                                       String minTranslationKey,
+                                                       String maxTranslationKey,
+                                                       IntSupplier minGetter,
+                                                       IntConsumer minSetter,
+                                                       IntSupplier maxGetter,
+                                                       IntConsumer maxSetter) {
+        int splitGap = 4;
+        int splitWidth = (CONTROL_WIDTH - splitGap) / 2;
+        DelaySliderButton[] sliders = new DelaySliderButton[2];
+        sliders[0] = addRenderableWidget(new DelaySliderButton(
+                x, y, splitWidth, maximumDelayMillis, minTranslationKey, minGetter, value -> {
+            minSetter.accept(value);
+            if (maxGetter.getAsInt() < value) {
+                maxSetter.accept(value);
+                if (sliders[1] != null) {
+                    sliders[1].syncFromGetter();
                 }
             }
         }));
-
-        stunningMaxDelaySlider = addRenderableWidget(new DelaySliderButton(x, y + CONTROL_SPACING * 3, "shield-helper.config.stunning_max_delay",
-                () -> config.stunningMaxDelayMillis, value -> {
-            config.stunningMaxDelayMillis = value;
-            if (config.stunningMinDelayMillis > value) {
-                config.stunningMinDelayMillis = value;
-                if (stunningMinDelaySlider != null) {
-                    stunningMinDelaySlider.syncFromGetter();
-                }
+        sliders[1] = addRenderableWidget(new DelaySliderButton(
+                x + splitWidth + splitGap, y, splitWidth, maximumDelayMillis,
+                maxTranslationKey, maxGetter, value -> {
+            maxSetter.accept(value);
+            if (minGetter.getAsInt() > value) {
+                minSetter.accept(value);
+                sliders[0].syncFromGetter();
             }
         }));
+        return sliders;
+    }
 
-        DelaySliderButton stunWebDelaySlider = addRenderableWidget(new DelaySliderButton(x, y + CONTROL_SPACING * 4,
-                "shield-helper.config.stun_web_delay", () -> config.stunWebDelayMillis, value -> config.stunWebDelayMillis = value));
-        stunWebDelaySlider.active = config.stunning && config.stunWeb;
+    private static void setDelayRangeActive(DelaySliderButton[] sliders, boolean active) {
+        sliders[0].active = active;
+        sliders[1].active = active;
+    }
 
-        addRenderableWidget(new DelaySliderButton(x, y + CONTROL_SPACING * 5, "shield-helper.config.switch_back_delay",
-                () -> config.switchBackDelayMillis, value -> config.switchBackDelayMillis = value));
+    private void addLatencyControls(int x, int y) {
+        pingCompensationButton = addRenderableWidget(Button.builder(pingCompensationText(), button -> {
+            config.cyclePingCompensationMode();
+            ShieldHelperConfig.save();
+            buildWidgets();
+        }).bounds(x, y, CONTROL_WIDTH, CONTROL_HEIGHT).build());
+
+        BoundedIntSliderButton manualPingSlider = addRenderableWidget(new BoundedIntSliderButton(
+                x,
+                y + CONTROL_SPACING,
+                "shield-helper.config.manual_ping",
+                ShieldHelperConfig.MIN_MANUAL_PING_MILLIS,
+                ShieldHelperConfig.MAX_MANUAL_PING_MILLIS,
+                ShieldHelperConfig.MANUAL_PING_STEP_MILLIS,
+                () -> config.manualPingMillis,
+                value -> config.manualPingMillis = value
+        ));
+        manualPingSlider.active = config.isManualPingCompensation();
+
+        BoundedIntSliderButton predictionLeadCapSlider = addRenderableWidget(new BoundedIntSliderButton(
+                x,
+                y + CONTROL_SPACING * 2,
+                "shield-helper.config.prediction_lead_cap",
+                ShieldHelperConfig.MIN_PREDICTION_LEAD_CAP_TICKS,
+                ShieldHelperConfig.MAX_PREDICTION_LEAD_CAP_TICKS,
+                1,
+                () -> config.predictionLeadCapTicks,
+                value -> config.predictionLeadCapTicks = value
+        ));
+        predictionLeadCapSlider.active = config.isPingCompensationEnabled();
     }
 
     private void updateButtonLabels() {
@@ -312,6 +430,9 @@ public final class ShieldHelperConfigScreen extends Screen {
         }
         if (delaysPageButton != null) {
             delaysPageButton.setMessage(delaysPageText());
+        }
+        if (latencyPageButton != null) {
+            latencyPageButton.setMessage(latencyPageText());
         }
         if (enabledButton != null) {
             enabledButton.setMessage(enabledText());
@@ -347,6 +468,9 @@ public final class ShieldHelperConfigScreen extends Screen {
         if (stunWebButton != null) {
             stunWebButton.setMessage(stunWebText());
         }
+        if (doubleStunWebButton != null) {
+            doubleStunWebButton.setMessage(doubleStunWebText());
+        }
         if (cooldownRequirementButton != null) {
             cooldownRequirementButton.setMessage(cooldownRequirementText());
         }
@@ -359,8 +483,14 @@ public final class ShieldHelperConfigScreen extends Screen {
         if (blatantModeButton != null) {
             blatantModeButton.setMessage(blatantModeText());
         }
+        if (superBlatantModeButton != null) {
+            superBlatantModeButton.setMessage(superBlatantModeText());
+        }
         if (missPercentageButton != null) {
             missPercentageButton.setMessage(missPercentageText());
+        }
+        if (pingCompensationButton != null) {
+            pingCompensationButton.setMessage(pingCompensationText());
         }
     }
 
@@ -374,6 +504,10 @@ public final class ShieldHelperConfigScreen extends Screen {
 
     private Component delaysPageText() {
         return pageText(PAGE_DELAYS, "shield-helper.config.page.delays");
+    }
+
+    private Component latencyPageText() {
+        return pageText(PAGE_LATENCY, "shield-helper.config.page.latency");
     }
 
     private Component pageText(int targetPage, String translationKey) {
@@ -445,6 +579,15 @@ public final class ShieldHelperConfigScreen extends Screen {
         return Component.translatable("shield-helper.config.stun_web", stateText(config.stunWeb));
     }
 
+    private Component doubleStunWebText() {
+        return Component.translatable(
+                "shield-helper.config.double_stun_web_mode",
+                Component.translatable(
+                        "shield-helper.config.double_stun_web_mode." + config.doubleStunWebMode
+                )
+        );
+    }
+
     private Component cooldownRequirementText() {
         return Component.translatable("shield-helper.config.require_cooldown", stateText(config.requireAttackCooldown));
     }
@@ -461,8 +604,42 @@ public final class ShieldHelperConfigScreen extends Screen {
         return Component.translatable("shield-helper.config.blatant_mode", stateText(config.blatantMode));
     }
 
+    private Component superBlatantModeText() {
+        return Component.translatable(
+                "shield-helper.config.super_blatant_mode",
+                stateText(config.superBlatantMode)
+        );
+    }
+
     private Component missPercentageText() {
         return Component.translatable("shield-helper.config.miss_percentage", Component.literal(config.missPercentage + "%"));
+    }
+
+    private Component pingCompensationText() {
+        Component mode = Component.translatable(
+                "shield-helper.config.ping_compensation." + config.pingCompensationMode
+        );
+        if (ShieldHelperConfig.PING_COMPENSATION_AUTO.equals(config.pingCompensationMode)
+                && this.minecraft != null) {
+            LatencyCompensation.Snapshot latency = LatencyCompensation.snapshot(this.minecraft);
+            if (latency.available()) {
+                LatencyCompensation.Profile profile = LatencyCompensation.profile(
+                        config.compensationPingMillis(latency.pingMillis()),
+                        latency.jitterMillis(),
+                        config.predictionLeadCapTicks
+                );
+                mode = Component.translatable(
+                        "shield-helper.config.ping_compensation.auto_live",
+                        latency.pingMillis(),
+                        latency.jitterMillis(),
+                        profile.leadTicks()
+                );
+            }
+        }
+        return Component.translatable(
+                "shield-helper.config.ping_compensation",
+                mode
+        );
     }
 
     private static Component stateText(boolean enabled) {
@@ -488,12 +665,102 @@ public final class ShieldHelperConfigScreen extends Screen {
 
     private static final class DelaySliderButton extends AbstractSliderButton {
         private final String translationKey;
+        private final int maximumDelayMillis;
         private final IntSupplier getter;
         private final IntConsumer setter;
 
         private DelaySliderButton(int x, int y, String translationKey, IntSupplier getter, IntConsumer setter) {
-            super(x, y, CONTROL_WIDTH, CONTROL_HEIGHT, Component.empty(), valueToSlider(getter.getAsInt()));
+            this(x, y, CONTROL_WIDTH, ShieldHelperConfig.MAX_DELAY_MILLIS,
+                    translationKey, getter, setter);
+        }
+
+        private DelaySliderButton(int x, int y, int width, int maximumDelayMillis,
+                                  String translationKey,
+                                  IntSupplier getter, IntConsumer setter) {
+            super(x, y, width, CONTROL_HEIGHT, Component.empty(),
+                    valueToSlider(getter.getAsInt(), maximumDelayMillis));
             this.translationKey = translationKey;
+            this.maximumDelayMillis = maximumDelayMillis;
+            this.getter = getter;
+            this.setter = setter;
+            updateMessage();
+        }
+
+        @Override
+        protected void updateMessage() {
+            setMessage(Component.translatable(
+                    translationKey,
+                    sliderToValue(this.value, this.maximumDelayMillis)
+            ));
+        }
+
+        @Override
+        protected void applyValue() {
+            setter.accept(sliderToValue(this.value, this.maximumDelayMillis));
+            ShieldHelperConfig.get().normalize();
+            syncFromGetter();
+        }
+
+        @Override
+        public boolean keyPressed(KeyEvent event) {
+            if (this.canChangeValue && (event.isLeft() || event.isRight())) {
+                int direction = event.isLeft() ? -1 : 1;
+                int nextValue = Math.max(0, Math.min(this.maximumDelayMillis,
+                        getter.getAsInt() + direction * ShieldHelperConfig.DELAY_STEP_MILLIS));
+                setter.accept(nextValue);
+                ShieldHelperConfig.get().normalize();
+                syncFromGetter();
+                return true;
+            }
+
+            return super.keyPressed(event);
+        }
+
+        private void syncFromGetter() {
+            this.value = valueToSlider(getter.getAsInt(), this.maximumDelayMillis);
+            updateMessage();
+        }
+
+        private static int sliderToValue(double value, int maximumDelayMillis) {
+            int steps = (int) Math.round(value * maximumDelayMillis
+                    / ShieldHelperConfig.DELAY_STEP_MILLIS);
+            return Math.min(maximumDelayMillis,
+                    steps * ShieldHelperConfig.DELAY_STEP_MILLIS);
+        }
+
+        private static double valueToSlider(int valueMillis, int maximumDelayMillis) {
+            if (valueMillis <= 0) {
+                return 0.0D;
+            }
+
+            return Math.min(valueMillis, maximumDelayMillis)
+                    / (double) maximumDelayMillis;
+        }
+    }
+
+    private static final class BoundedIntSliderButton extends AbstractSliderButton {
+        private final String translationKey;
+        private final int minimum;
+        private final int maximum;
+        private final int step;
+        private final IntSupplier getter;
+        private final IntConsumer setter;
+
+        private BoundedIntSliderButton(int x, int y, String translationKey,
+                                       int minimum, int maximum, int step,
+                                       IntSupplier getter, IntConsumer setter) {
+            super(
+                    x,
+                    y,
+                    CONTROL_WIDTH,
+                    CONTROL_HEIGHT,
+                    Component.empty(),
+                    valueToSlider(getter.getAsInt(), minimum, maximum)
+            );
+            this.translationKey = translationKey;
+            this.minimum = minimum;
+            this.maximum = maximum;
+            this.step = step;
             this.getter = getter;
             this.setter = setter;
             updateMessage();
@@ -515,9 +782,7 @@ public final class ShieldHelperConfigScreen extends Screen {
         public boolean keyPressed(KeyEvent event) {
             if (this.canChangeValue && (event.isLeft() || event.isRight())) {
                 int direction = event.isLeft() ? -1 : 1;
-                int nextValue = Math.max(0, Math.min(ShieldHelperConfig.MAX_DELAY_MILLIS,
-                        getter.getAsInt() + direction * ShieldHelperConfig.DELAY_STEP_MILLIS));
-                setter.accept(nextValue);
+                setter.accept(Math.max(minimum, Math.min(maximum, getter.getAsInt() + direction * step)));
                 ShieldHelperConfig.get().normalize();
                 syncFromGetter();
                 return true;
@@ -527,24 +792,87 @@ public final class ShieldHelperConfigScreen extends Screen {
         }
 
         private void syncFromGetter() {
-            this.value = valueToSlider(getter.getAsInt());
+            this.value = valueToSlider(getter.getAsInt(), minimum, maximum);
+            updateMessage();
+        }
+
+        private int sliderToValue(double value) {
+            int stepCount = (int) Math.round(value * (maximum - minimum) / step);
+            return Math.max(minimum, Math.min(maximum, minimum + stepCount * step));
+        }
+
+        private static double valueToSlider(int value, int minimum, int maximum) {
+            int clamped = Math.max(minimum, Math.min(value, maximum));
+            return (clamped - minimum) / (double) (maximum - minimum);
+        }
+    }
+
+    private static final class WebReserveSliderButton extends AbstractSliderButton {
+        private WebReserveSliderButton(int x, int y, int width) {
+            super(
+                    x,
+                    y,
+                    width,
+                    CONTROL_HEIGHT,
+                    Component.empty(),
+                    valueToSlider(ShieldHelperConfig.get().minimumWebReserve)
+            );
+            updateMessage();
+        }
+
+        @Override
+        protected void updateMessage() {
+            setMessage(Component.translatable(
+                    "shield-helper.config.minimum_web_reserve",
+                    sliderToValue(this.value)
+            ));
+        }
+
+        @Override
+        protected void applyValue() {
+            ShieldHelperConfig config = ShieldHelperConfig.get();
+            config.minimumWebReserve = sliderToValue(this.value);
+            config.normalize();
+            syncFromConfig();
+        }
+
+        @Override
+        public boolean keyPressed(KeyEvent event) {
+            if (this.canChangeValue && (event.isLeft() || event.isRight())) {
+                int direction = event.isLeft() ? -1 : 1;
+                ShieldHelperConfig config = ShieldHelperConfig.get();
+                config.minimumWebReserve = Math.max(
+                        0,
+                        Math.min(
+                                ShieldHelperConfig.MAXIMUM_WEB_RESERVE,
+                                config.minimumWebReserve + direction
+                        )
+                );
+                config.normalize();
+                syncFromConfig();
+                return true;
+            }
+            return super.keyPressed(event);
+        }
+
+        private void syncFromConfig() {
+            this.value = valueToSlider(ShieldHelperConfig.get().minimumWebReserve);
             updateMessage();
         }
 
         private static int sliderToValue(double value) {
-            int steps = (int) Math.round(value * ShieldHelperConfig.MAX_DELAY_MILLIS
-                    / ShieldHelperConfig.DELAY_STEP_MILLIS);
-            return Math.min(ShieldHelperConfig.MAX_DELAY_MILLIS,
-                    steps * ShieldHelperConfig.DELAY_STEP_MILLIS);
+            return Math.max(
+                    0,
+                    Math.min(
+                            ShieldHelperConfig.MAXIMUM_WEB_RESERVE,
+                            (int) Math.round(value * ShieldHelperConfig.MAXIMUM_WEB_RESERVE)
+                    )
+            );
         }
 
-        private static double valueToSlider(int valueMillis) {
-            if (valueMillis <= 0) {
-                return 0.0D;
-            }
-
-            return Math.min(valueMillis, ShieldHelperConfig.MAX_DELAY_MILLIS)
-                    / (double) ShieldHelperConfig.MAX_DELAY_MILLIS;
+        private static double valueToSlider(int reserve) {
+            return Math.max(0, Math.min(reserve, ShieldHelperConfig.MAXIMUM_WEB_RESERVE))
+                    / (double) ShieldHelperConfig.MAXIMUM_WEB_RESERVE;
         }
     }
 }

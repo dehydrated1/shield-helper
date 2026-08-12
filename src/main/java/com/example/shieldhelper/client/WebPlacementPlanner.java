@@ -12,9 +12,22 @@ import net.minecraft.world.phys.BlockHitResult;
 import net.minecraft.world.phys.HitResult;
 import net.minecraft.world.phys.Vec3;
 
+import java.util.ArrayList;
+import java.util.LinkedHashSet;
+import java.util.List;
 import java.util.Objects;
+import java.util.Set;
+import java.util.function.Predicate;
 
 public final class WebPlacementPlanner {
+    private static final int SHORT_HORIZON_TICKS = 4;
+    private static final int MAXIMUM_LATENCY_LEAD_TICKS = 6;
+    private static final float PLANNING_MAX_YAW_STEP_DEGREES = 30.0F;
+    private static final float PLANNING_MAX_PITCH_STEP_DEGREES = 20.0F;
+    private static final double CAPTURE_SCORE_WEIGHT = 1_000.0D;
+    private static final double ROTATION_TICK_SCORE_WEIGHT = 10.0D;
+    private static final double ROTATION_DELTA_SCORE_WEIGHT = 0.01D;
+    private static final double CELL_EDGE_EPSILON = 1.0E-5D;
     private static final int LANDING_PREDICTION_TICKS = 16;
     private static final int LANDING_GROUND_SEARCH_BLOCKS = 8;
     private static final double PREDICTION_GRAVITY = 0.08D;
@@ -22,6 +35,7 @@ public final class WebPlacementPlanner {
     private static final double PREDICTION_HORIZONTAL_DRAG = 0.91D;
     private static final double BETWEEN_TARGET_TOLERANCE_BLOCKS = 0.75D;
     private static final double MAX_LINE_OFFSET_BLOCKS = 1.25D;
+    private static final double[] AGGRESSIVE_FACE_OFFSETS = {0.0D, -0.35D, 0.35D};
     private static final Direction[] PLACEMENT_DIRECTIONS = {
             Direction.UP,
             Direction.NORTH,
@@ -38,27 +52,165 @@ public final class WebPlacementPlanner {
     }
 
     public Plan findBestPlacement(LocalPlayer player, LivingEntity target) {
-        BlockPos targetFeet = BlockPos.containing(feetPosition(target));
-        Plan targetPlan = findPlacement(player, target, targetFeet);
-        if (targetPlan != null) {
-            return targetPlan;
+        return findBestPlacement(player, target, false);
+    }
+
+    public Plan findBestPlacement(LocalPlayer player, LivingEntity target,
+                                  boolean aggressiveHitSampling) {
+        return findBestPlacement(player, target, aggressiveHitSampling, null);
+    }
+
+    public Plan findBestPlacement(LocalPlayer player, LivingEntity target,
+                                  boolean aggressiveHitSampling, BlockPos excludedWebPos) {
+        return findBestPlacement(
+                player,
+                target,
+                aggressiveHitSampling,
+                excludedWebPos,
+                excludedWebPos != null
+        );
+    }
+
+    public Plan findBestPlacement(LocalPlayer player, LivingEntity target,
+                                  boolean aggressiveHitSampling, BlockPos excludedWebPos,
+                                  boolean includeUpperCandidates) {
+        return findBestPlacement(
+                player,
+                target,
+                aggressiveHitSampling,
+                excludedWebPos,
+                includeUpperCandidates,
+                plan -> true
+        );
+    }
+
+    public Plan findBestPlacement(LocalPlayer player, LivingEntity target,
+                                  boolean aggressiveHitSampling, BlockPos excludedWebPos,
+                                  boolean includeUpperCandidates,
+                                  Predicate<Plan> candidateFilter) {
+        return findBestPlacement(
+                player,
+                target,
+                aggressiveHitSampling,
+                excludedWebPos,
+                includeUpperCandidates,
+                candidateFilter,
+                0
+        );
+    }
+
+    public Plan findBestPlacement(LocalPlayer player, LivingEntity target,
+                                  boolean aggressiveHitSampling, BlockPos excludedWebPos,
+                                  boolean includeUpperCandidates,
+                                  Predicate<Plan> candidateFilter,
+                                  int latencyLeadTicks) {
+        if (player == null || target == null) {
+            return null;
+        }
+        Predicate<Plan> effectiveFilter = candidateFilter == null ? plan -> true : candidateFilter;
+        int leadTicks = Math.max(0, Math.min(MAXIMUM_LATENCY_LEAD_TICKS, latencyLeadTicks));
+
+        Vec3 targetFeet = feetPosition(target);
+        Vec3 targetVelocity = target.getDeltaMovement();
+        boolean grounded = target.onGround() && Math.abs(targetVelocity.y) < 0.05D;
+        List<Vec3> trajectory = predictShortHorizon(
+                targetFeet,
+                targetVelocity,
+                grounded,
+                SHORT_HORIZON_TICKS + leadTicks
+        );
+        double targetWidth = targetWidth(target);
+        int firstCandidateTick = Math.min(leadTicks, Math.max(0, trajectory.size() - 1));
+        List<Vec3> candidateTrajectory = trajectory.subList(firstCandidateTick, trajectory.size());
+
+        Plan bestPlan = null;
+        double bestScore = Double.POSITIVE_INFINITY;
+        for (BlockPos candidatePos : candidateCells(
+                candidateTrajectory,
+                targetWidth,
+                excludedWebPos,
+                includeUpperCandidates
+        )) {
+            Plan plan = findPlacement(
+                    player,
+                    target,
+                    candidatePos,
+                    aggressiveHitSampling,
+                    effectiveFilter,
+                    leadTicks
+            );
+            if (plan == null) {
+                continue;
+            }
+
+            int rotationTicks = estimateRotationTicks(
+                    player.getYRot(),
+                    player.getXRot(),
+                    plan.rotation()
+            );
+            int scoringRotationTicks = aggressiveHitSampling ? 1 : rotationTicks;
+            int captureTick = captureTick(
+                    trajectory.size(),
+                    rotationTicks,
+                    aggressiveHitSampling,
+                    leadTicks
+            );
+            double rotationDelta = RotationMath.deltaDegrees(
+                    player.getYRot(),
+                    player.getXRot(),
+                    plan.rotation()
+            );
+            double score = candidateScore(
+                    candidatePos,
+                    trajectory.get(captureTick),
+                    targetWidth,
+                    scoringRotationTicks,
+                    rotationDelta
+            );
+            if (score < bestScore) {
+                bestScore = score;
+                bestPlan = plan;
+            }
+        }
+        if (bestPlan != null) {
+            return bestPlan;
         }
 
         BlockPos landingPos = predictLandingWebPos(target);
-        return landingPos != null && !landingPos.equals(targetFeet)
-                ? findPlacement(player, target, landingPos)
+        return landingPos != null
+                && !landingPos.equals(BlockPos.containing(targetFeet))
+                && !landingPos.equals(excludedWebPos)
+                ? findPlacement(
+                        player,
+                        target,
+                        landingPos,
+                        aggressiveHitSampling,
+                        effectiveFilter,
+                        leadTicks
+                )
                 : null;
     }
 
     public boolean isPlanValid(LocalPlayer player, LivingEntity target, Plan plan) {
+        return isPlanValid(player, target, plan, 0);
+    }
+
+    public boolean isPlanValid(LocalPlayer player, LivingEntity target, Plan plan,
+                               int latencyLeadTicks) {
         return player != null && target != null && plan != null
-                && isWebBetween(player, target, plan.webPos())
+                && isWebBetween(player, target, plan.webPos(), latencyLeadTicks)
                 && isValidPlacementHit(player, plan.intendedHit(), plan.webPos())
                 && rayReachesPlannedFace(player, plan.intendedHit());
     }
 
     public BlockHitResult exactCameraHit(LocalPlayer player, LivingEntity target, Plan plan) {
-        if (!isPlanValid(player, target, plan) || this.minecraft.level == null) {
+        return exactCameraHit(player, target, plan, 0);
+    }
+
+    public BlockHitResult exactCameraHit(LocalPlayer player, LivingEntity target, Plan plan,
+                                         int latencyLeadTicks) {
+        if (!isPlanValid(player, target, plan, latencyLeadTicks)
+                || this.minecraft.level == null) {
             return null;
         }
 
@@ -109,24 +261,36 @@ public final class WebPlacementPlanner {
                 <= MAX_LINE_OFFSET_BLOCKS * MAX_LINE_OFFSET_BLOCKS;
     }
 
-    private Plan findPlacement(LocalPlayer player, LivingEntity target, BlockPos webPos) {
-        if (webPos == null || !isWebBetween(player, target, webPos)) {
+    private Plan findPlacement(LocalPlayer player, LivingEntity target, BlockPos webPos,
+                               boolean aggressiveHitSampling,
+                               Predicate<Plan> candidateFilter,
+                               int latencyLeadTicks) {
+        if (webPos == null || !isWebBetween(player, target, webPos, latencyLeadTicks)) {
             return null;
         }
 
-        BlockHitResult hitResult = findPlacementHit(player, webPos);
+        BlockHitResult hitResult = findPlacementHit(
+                player,
+                webPos,
+                aggressiveHitSampling,
+                candidateFilter
+        );
         RotationMath.Rotation rotation = hitResult == null
                 ? null
                 : RotationMath.toTarget(player.getEyePosition(), hitResult.getLocation());
         return rotation == null ? null : new Plan(webPos.immutable(), hitResult, rotation);
     }
 
-    private BlockHitResult findPlacementHit(LocalPlayer player, BlockPos webPos) {
+    private BlockHitResult findPlacementHit(LocalPlayer player, BlockPos webPos,
+                                            boolean aggressiveHitSampling,
+                                            Predicate<Plan> candidateFilter) {
         if (this.minecraft.level == null || player == null || !canPlaceCobwebAt(webPos)) {
             return null;
         }
 
         BlockHitResult bestHit = null;
+        int bestRotationTicks = Integer.MAX_VALUE;
+        double bestFaceOffsetSquared = Double.POSITIVE_INFINITY;
         double bestRotationDelta = Double.POSITIVE_INFINITY;
         for (Direction direction : PLACEMENT_DIRECTIONS) {
             BlockPos clickedPos = webPos.relative(direction.getOpposite());
@@ -139,25 +303,71 @@ public final class WebPlacementPlanner {
                 continue;
             }
 
-            Vec3 hitLocation = Vec3.atCenterOf(clickedPos).add(
+            Vec3 faceCenter = Vec3.atCenterOf(clickedPos).add(
                     direction.getStepX() * 0.5D,
                     direction.getStepY() * 0.5D,
                     direction.getStepZ() * 0.5D
             );
-            BlockHitResult hitResult = new BlockHitResult(hitLocation, direction, clickedPos, false);
-            if (!isValidPlacementHit(player, hitResult, webPos) || !rayReachesPlannedFace(player, hitResult)) {
-                continue;
-            }
+            for (Vec3 hitLocation : faceHitLocations(clickedPos, direction, aggressiveHitSampling)) {
+                BlockHitResult hitResult = new BlockHitResult(hitLocation, direction, clickedPos, false);
+                if (!isValidPlacementHit(player, hitResult, webPos)
+                        || !rayReachesPlannedFace(player, hitResult)) {
+                    continue;
+                }
 
-            RotationMath.Rotation rotation = RotationMath.toTarget(player.getEyePosition(), hitLocation);
-            double rotationDelta = RotationMath.deltaDegrees(player.getYRot(), player.getXRot(), rotation);
-            if (rotationDelta < bestRotationDelta) {
-                bestRotationDelta = rotationDelta;
-                bestHit = hitResult;
+                RotationMath.Rotation rotation = RotationMath.toTarget(player.getEyePosition(), hitLocation);
+                Plan candidate = rotation == null
+                        ? null
+                        : new Plan(webPos.immutable(), hitResult, rotation);
+                if (candidate == null || !candidateFilter.test(candidate)) {
+                    continue;
+                }
+                int rotationTicks = estimateRotationTicks(player.getYRot(), player.getXRot(), rotation);
+                double faceOffsetSquared = hitLocation.distanceToSqr(faceCenter);
+                double rotationDelta = RotationMath.deltaDegrees(player.getYRot(), player.getXRot(), rotation);
+                if (rotationTicks < bestRotationTicks
+                        || rotationTicks == bestRotationTicks
+                        && (faceOffsetSquared < bestFaceOffsetSquared
+                        || faceOffsetSquared == bestFaceOffsetSquared
+                        && rotationDelta < bestRotationDelta)) {
+                    bestRotationTicks = rotationTicks;
+                    bestFaceOffsetSquared = faceOffsetSquared;
+                    bestRotationDelta = rotationDelta;
+                    bestHit = hitResult;
+                }
             }
         }
 
         return bestHit;
+    }
+
+    static List<Vec3> faceHitLocations(BlockPos clickedPos, Direction direction,
+                                       boolean aggressiveHitSampling) {
+        if (clickedPos == null || direction == null) {
+            return List.of();
+        }
+
+        Vec3 faceCenter = Vec3.atCenterOf(clickedPos).add(
+                direction.getStepX() * 0.5D,
+                direction.getStepY() * 0.5D,
+                direction.getStepZ() * 0.5D
+        );
+        if (!aggressiveHitSampling) {
+            return List.of(faceCenter);
+        }
+
+        List<Vec3> locations = new ArrayList<>(9);
+        for (double firstOffset : AGGRESSIVE_FACE_OFFSETS) {
+            for (double secondOffset : AGGRESSIVE_FACE_OFFSETS) {
+                Vec3 location = switch (direction.getAxis()) {
+                    case X -> faceCenter.add(0.0D, firstOffset, secondOffset);
+                    case Y -> faceCenter.add(firstOffset, 0.0D, secondOffset);
+                    case Z -> faceCenter.add(firstOffset, secondOffset, 0.0D);
+                };
+                locations.add(location);
+            }
+        }
+        return List.copyOf(locations);
     }
 
     private BlockPos predictLandingWebPos(LivingEntity target) {
@@ -263,9 +473,203 @@ public final class WebPlacementPlanner {
                 && player.getEyePosition().distanceToSqr(hitResult.getLocation()) <= maxDistance * maxDistance;
     }
 
-    private boolean isWebBetween(LocalPlayer player, LivingEntity target, BlockPos webPos) {
-        return player != null && target != null
-                && isBetween(feetPosition(player), feetPosition(target), webPos);
+    private boolean isWebBetween(LocalPlayer player, LivingEntity target, BlockPos webPos,
+                                 int latencyLeadTicks) {
+        if (player == null || target == null) {
+            return false;
+        }
+
+        Vec3 playerFeet = feetPosition(player);
+        Vec3 targetFeet = feetPosition(target);
+        if (isBetween(playerFeet, targetFeet, webPos)) {
+            return true;
+        }
+
+        Vec3 velocity = target.getDeltaMovement();
+        boolean grounded = target.onGround() && Math.abs(velocity.y) < 0.05D;
+        List<Vec3> trajectory = predictShortHorizon(
+                targetFeet,
+                velocity,
+                grounded,
+                validationHorizonTicks(latencyLeadTicks)
+        );
+        for (int tick = 1; tick < trajectory.size(); tick++) {
+            if (isBetween(playerFeet, trajectory.get(tick), webPos)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    static int validationHorizonTicks(int latencyLeadTicks) {
+        int leadTicks = Math.max(
+                0,
+                Math.min(MAXIMUM_LATENCY_LEAD_TICKS, latencyLeadTicks)
+        );
+        return SHORT_HORIZON_TICKS + leadTicks;
+    }
+
+    static List<Vec3> predictShortHorizon(Vec3 feetPosition, Vec3 initialVelocity,
+                                          boolean grounded, int ticks) {
+        if (feetPosition == null || initialVelocity == null || ticks < 0
+                || !isFinite(feetPosition) || !isFinite(initialVelocity)) {
+            return List.of();
+        }
+
+        List<Vec3> trajectory = new ArrayList<>(ticks + 1);
+        Vec3 position = feetPosition;
+        Vec3 velocity = initialVelocity;
+        trajectory.add(position);
+        for (int tick = 1; tick <= ticks; tick++) {
+            position = position.add(velocity);
+            if (grounded) {
+                position = new Vec3(position.x, feetPosition.y, position.z);
+            }
+            trajectory.add(position);
+
+            velocity = new Vec3(
+                    velocity.x * PREDICTION_HORIZONTAL_DRAG,
+                    grounded ? 0.0D : (velocity.y - PREDICTION_GRAVITY) * PREDICTION_VERTICAL_DRAG,
+                    velocity.z * PREDICTION_HORIZONTAL_DRAG
+            );
+        }
+        return List.copyOf(trajectory);
+    }
+
+    static int captureTick(int trajectorySize, int rotationTicks,
+                           boolean aggressiveHitSampling, int latencyLeadTicks) {
+        if (trajectorySize <= 0) {
+            return 0;
+        }
+        int baseTicks = aggressiveHitSampling ? 1 : Math.max(1, rotationTicks);
+        long desired = (long) Math.max(0, latencyLeadTicks) + baseTicks;
+        return (int) Math.min(trajectorySize - 1L, desired);
+    }
+
+    static List<BlockPos> candidateCells(List<Vec3> trajectory, double targetWidth) {
+        return candidateCells(trajectory, targetWidth, null);
+    }
+
+    static List<BlockPos> candidateCells(List<Vec3> trajectory, double targetWidth,
+                                         BlockPos excludedWebPos) {
+        return candidateCells(trajectory, targetWidth, excludedWebPos, excludedWebPos != null);
+    }
+
+    static List<BlockPos> candidateCells(List<Vec3> trajectory, double targetWidth,
+                                         BlockPos excludedWebPos, boolean includeUpperCandidates) {
+        if (trajectory == null || trajectory.isEmpty() || !Double.isFinite(targetWidth)) {
+            return List.of();
+        }
+
+        double halfWidth = Math.max(0.0D, targetWidth * 0.5D);
+        Set<BlockPos> candidates = new LinkedHashSet<>();
+        for (Vec3 feet : trajectory) {
+            if (!isFinite(feet)) {
+                continue;
+            }
+
+            int minimumX = floor(feet.x - halfWidth + CELL_EDGE_EPSILON);
+            int maximumX = floor(feet.x + halfWidth - CELL_EDGE_EPSILON);
+            int minimumZ = floor(feet.z - halfWidth + CELL_EDGE_EPSILON);
+            int maximumZ = floor(feet.z + halfWidth - CELL_EDGE_EPSILON);
+            int y = floor(feet.y + CELL_EDGE_EPSILON);
+            for (int x = minimumX; x <= maximumX; x++) {
+                for (int z = minimumZ; z <= maximumZ; z++) {
+                    BlockPos candidate = new BlockPos(x, y, z);
+                    if (!candidate.equals(excludedWebPos)) {
+                        candidates.add(candidate);
+                    }
+                    if (includeUpperCandidates) {
+                        // A successful feet web gives the recovery pass a natural
+                        // support block for a vertical double-web. Lead cells still
+                        // compete normally, so moving targets prefer interception.
+                        BlockPos upperCandidate = candidate.above();
+                        if (!upperCandidate.equals(excludedWebPos)) {
+                            candidates.add(upperCandidate);
+                        }
+                    }
+                }
+            }
+        }
+        return List.copyOf(candidates);
+    }
+
+    static int estimateRotationTicks(float currentYaw, float currentPitch,
+                                     RotationMath.Rotation targetRotation) {
+        if (targetRotation == null) {
+            return Integer.MAX_VALUE;
+        }
+
+        double yawDelta = Math.abs(RotationMath.wrapDegrees(targetRotation.yaw() - currentYaw));
+        double pitchDelta = Math.abs(targetRotation.pitch() - currentPitch);
+        int yawTicks = (int) Math.ceil(yawDelta / PLANNING_MAX_YAW_STEP_DEGREES);
+        int pitchTicks = (int) Math.ceil(pitchDelta / PLANNING_MAX_PITCH_STEP_DEGREES);
+        return Math.max(yawTicks, pitchTicks);
+    }
+
+    static double candidateScore(BlockPos webPos, Vec3 predictedFeet, double targetWidth,
+                                 int rotationTicks, double rotationDelta) {
+        if (webPos == null || predictedFeet == null || !isFinite(predictedFeet)
+                || !Double.isFinite(targetWidth) || !Double.isFinite(rotationDelta)) {
+            return Double.POSITIVE_INFINITY;
+        }
+
+        double captureCost = captureDistanceSquared(webPos, predictedFeet, targetWidth);
+        return captureCost * CAPTURE_SCORE_WEIGHT
+                + Math.max(0, rotationTicks) * ROTATION_TICK_SCORE_WEIGHT
+                + Math.max(0.0D, rotationDelta) * ROTATION_DELTA_SCORE_WEIGHT;
+    }
+
+    private static double captureDistanceSquared(BlockPos webPos, Vec3 feet, double targetWidth) {
+        double halfWidth = Math.max(0.0D, targetWidth * 0.5D);
+        double xGap = intervalGap(
+                webPos.getX(),
+                webPos.getX() + 1.0D,
+                feet.x - halfWidth,
+                feet.x + halfWidth
+        );
+        double yGap = intervalGap(
+                webPos.getY(),
+                webPos.getY() + 1.0D,
+                feet.y,
+                feet.y + 1.0D
+        );
+        double zGap = intervalGap(
+                webPos.getZ(),
+                webPos.getZ() + 1.0D,
+                feet.z - halfWidth,
+                feet.z + halfWidth
+        );
+        return xGap * xGap + yGap * yGap + zGap * zGap;
+    }
+
+    private static double intervalGap(double firstMinimum, double firstMaximum,
+                                      double secondMinimum, double secondMaximum) {
+        if (firstMaximum < secondMinimum) {
+            return secondMinimum - firstMaximum;
+        }
+        if (secondMaximum < firstMinimum) {
+            return firstMinimum - secondMaximum;
+        }
+        return 0.0D;
+    }
+
+    private static double targetWidth(LivingEntity target) {
+        return Math.max(
+                target.getBoundingBox().maxX - target.getBoundingBox().minX,
+                target.getBoundingBox().maxZ - target.getBoundingBox().minZ
+        );
+    }
+
+    private static boolean isFinite(Vec3 vector) {
+        return vector != null
+                && Double.isFinite(vector.x)
+                && Double.isFinite(vector.y)
+                && Double.isFinite(vector.z);
+    }
+
+    private static int floor(double value) {
+        return (int) Math.floor(value);
     }
 
     private boolean rayReachesPlannedFace(LocalPlayer player, BlockHitResult plannedHit) {

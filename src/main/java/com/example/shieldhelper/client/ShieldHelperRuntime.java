@@ -12,6 +12,7 @@ import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
 import net.fabricmc.fabric.api.client.networking.v1.ClientPlayConnectionEvents;
 import net.minecraft.client.KeyMapping;
 import net.minecraft.client.Minecraft;
+import net.minecraft.client.player.LocalPlayer;
 import net.minecraft.network.chat.Component;
 import net.minecraft.resources.Identifier;
 
@@ -54,17 +55,35 @@ public final class ShieldHelperRuntime {
         ShieldSequenceController.cancelActive();
         VanillaWebInteraction.cancel();
         SilentRotation.clear();
+        LatencyCompensation.reset();
+    }
+
+    public static void beforePlayerMovement(LocalPlayer player) {
+        Minecraft client = Minecraft.getInstance();
+        if (player == null || client.player != player) {
+            return;
+        }
+
+        // This hook runs after AbstractClientPlayer.tick refreshes input but before
+        // LocalPlayer sends input and movement. Packet actions dispatched here are
+        // therefore part of the upcoming vanilla movement tick.
+        ShieldSequenceController.tickActive(client);
     }
 
     private static void tick(Minecraft client) {
+        ShieldHelperConfig config = ShieldHelperConfig.get();
+        if (config.isPingCompensationEnabled()) {
+            LatencyCompensation.tick(client);
+        } else {
+            // Off is a hard boundary: do not retain or refresh any latency state.
+            LatencyCompensation.reset();
+        }
         VanillaWebInteraction.cancelIfScreenOpen(client);
         if (triggerCooldownTicks > 0) {
             triggerCooldownTicks--;
         }
 
-        ShieldHelperConfig config = ShieldHelperConfig.get();
         handleMacroToggleHotkey(client, config);
-        ShieldSequenceController.tickActive(client);
     }
 
     private static void handleMacroToggleHotkey(Minecraft client, ShieldHelperConfig config) {
