@@ -7,6 +7,9 @@ import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.player.Player;
+import net.minecraft.world.InteractionHand;
+import net.minecraft.world.InteractionResult;
+import net.minecraft.world.phys.BlockHitResult;
 import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Shadow;
@@ -33,6 +36,16 @@ public abstract class ClientPlayerInteractionManagerMixin {
         if (this.shieldhelper$controller().handleAttack(player, target)) {
             ci.cancel();
         }
+    }
+
+    @Inject(method = "useItemOn", at = @At("HEAD"))
+    private void shieldhelper$capturePlacementBeforePrediction(
+            net.minecraft.client.player.LocalPlayer player,
+            InteractionHand hand,
+            BlockHitResult hitResult,
+            CallbackInfoReturnable<InteractionResult> cir
+    ) {
+        ShieldSequenceController.beforeUseItemOnPrediction(player, hand, hitResult);
     }
 
     @Inject(method = "startDestroyBlock", at = @At("HEAD"), cancellable = true)

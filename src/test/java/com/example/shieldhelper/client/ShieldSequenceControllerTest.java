@@ -99,6 +99,37 @@ final class ShieldSequenceControllerTest {
     }
 
     @Test
+    void aPostSendAttackFailureStillOwnsItsRequiredSwing() {
+        assertFalse(ShieldSequenceController.shouldSwingAfterAttackFailure(false, false));
+        assertTrue(ShieldSequenceController.shouldSwingAfterAttackFailure(true, false));
+        assertFalse(ShieldSequenceController.shouldSwingAfterAttackFailure(true, true));
+    }
+
+    @Test
+    void outerSwingRepairIsScopedAndCannotDuplicateAnObservedSwing() {
+        assertTrue(ShieldSequenceController.shouldRepairOuterAttackSwing(
+                true, true, true, false
+        ));
+        assertFalse(ShieldSequenceController.shouldRepairOuterAttackSwing(
+                false, true, true, false
+        ));
+        assertFalse(ShieldSequenceController.shouldRepairOuterAttackSwing(
+                true, false, true, false
+        ));
+        assertFalse(ShieldSequenceController.shouldRepairOuterAttackSwing(
+                true, true, true, true
+        ));
+    }
+
+    @Test
+    void failedLocalPlacementDoesNotSkipGrimsExpectedSequenceId() {
+        assertTrue(ShieldSequenceController.rollsBackSkippedPrediction(7, 8, false));
+        assertFalse(ShieldSequenceController.rollsBackSkippedPrediction(7, 8, true));
+        assertFalse(ShieldSequenceController.rollsBackSkippedPrediction(7, 7, false));
+        assertFalse(ShieldSequenceController.rollsBackSkippedPrediction(-1, 0, false));
+    }
+
+    @Test
     void deferredImmediateFirstAttackRunsOnlyAtPrePhysicsHead() {
         assertTrue(ShieldSequenceController.shouldRunImmediateFirstAttackBeforePhysics(
                 ShieldSequenceController.State.WAITING_TO_ATTACK,
@@ -131,6 +162,15 @@ final class ShieldSequenceControllerTest {
         assertTrue(ShieldSequenceController.canSendImmediateFirstAttack(true, false));
         assertTrue(ShieldSequenceController.canSendImmediateFirstAttack(false, true));
         assertFalse(ShieldSequenceController.canSendImmediateFirstAttack(false, false));
+        assertTrue(ShieldSequenceController.holdsPublishedRotationForImmediateFirst(
+                true, false
+        ));
+        assertFalse(ShieldSequenceController.holdsPublishedRotationForImmediateFirst(
+                true, true
+        ));
+        assertFalse(ShieldSequenceController.holdsPublishedRotationForImmediateFirst(
+                false, false
+        ));
         assertFalse(ShieldSequenceController.refreshesFirstAttackTickStartRange(10L, 10L));
         assertTrue(ShieldSequenceController.refreshesFirstAttackTickStartRange(10L, 11L));
     }
@@ -288,6 +328,24 @@ final class ShieldSequenceControllerTest {
     }
 
     @Test
+    void regularQueuedAttackRequiresTheCurrentVisibleRayToStillCrossTheTarget() {
+        Vec3 publishedEye = new Vec3(0.0D, 1.0D, 0.0D);
+        AABB target = new AABB(-0.3D, 0.5D, 2.0D, 0.3D, 1.5D, 2.6D);
+        RotationMath.Rotation onTarget = new RotationMath.Rotation(0.0F, 0.0F);
+        RotationMath.Rotation movedCamera = new RotationMath.Rotation(90.0F, 0.0F);
+
+        assertTrue(ShieldSequenceController.currentVisibleAttackRayIsSafe(
+                false, publishedEye, target, onTarget, 3.0D
+        ));
+        assertFalse(ShieldSequenceController.currentVisibleAttackRayIsSafe(
+                false, publishedEye, target, movedCamera, 3.0D
+        ));
+        assertTrue(ShieldSequenceController.currentVisibleAttackRayIsSafe(
+                true, publishedEye, target, movedCamera, 3.0D
+        ));
+    }
+
+    @Test
     void customAttackRangeComponentsConservativelyCapSwappedWeaponReach() {
         assertEquals(1.95D, ShieldSequenceController.conservativeAttackReach(
                 4.5D, 4.0D, Double.NaN, 2.0D
@@ -300,6 +358,28 @@ final class ShieldSequenceControllerTest {
         ), 0.0001D);
         assertEquals(0.0D, ShieldSequenceController.conservativeAttackReach(
                 Double.NaN, 4.0D, 3.5D, 3.0D
+        ));
+    }
+
+    @Test
+    void heldItemsThatChangeMovementPredictionAreRejected() {
+        assertTrue(ShieldSequenceController.isMovementAffectingAttributePath(
+                "movement_speed"
+        ));
+        assertTrue(ShieldSequenceController.isMovementAffectingAttributePath(
+                "gravity"
+        ));
+        assertTrue(ShieldSequenceController.isMovementAffectingAttributePath(
+                "knockback_resistance"
+        ));
+        assertFalse(ShieldSequenceController.isMovementAffectingAttributePath(
+                "attack_damage"
+        ));
+        assertFalse(ShieldSequenceController.isMovementAffectingAttributePath(
+                "block_interaction_range"
+        ));
+        assertTrue(ShieldSequenceController.isMovementAffectingAttributePath(
+                "custom_locomotion"
         ));
     }
 
@@ -376,11 +456,95 @@ final class ShieldSequenceControllerTest {
         assertEquals(35.0D, ShieldSequenceController.publishedYawStep(
                 12.0D, 10.0F, 5.0F, 45.0F, 8.0F
         ), 0.0001D);
+        assertEquals(340.0D, ShieldSequenceController.publishedYawStep(
+                12.0D, 170.0F, 5.0F, -170.0F, 8.0F
+        ), 0.0001D);
         assertEquals(0.0D, ShieldSequenceController.publishedYawStep(
                 12.0D, 10.0F, 5.0F, 10.0F, 8.0F
         ), 0.0001D);
         assertEquals(12.0D, ShieldSequenceController.publishedYawStep(
                 12.0D, 10.0F, 5.0F, 10.0F, 5.0F
         ), 0.0001D);
+        assertEquals(
+                ShieldSequenceController.publishedYawStep(
+                        0.0D, 1_000_000.0F, 0.0F, 0.01F, 0.0F
+                ),
+                ShieldSequenceController.publishedYawStep(
+                        0.0D, 1_000_000.0F, 0.0F, 0.02F, 0.0F
+                ),
+                "Controller tracking must use Grim's float subtraction"
+        );
+    }
+
+    @Test
+    void placementUsesTheLatestObservedPacketDeltaAtActionTime() {
+        assertEquals(8.0D, ShieldSequenceController.currentPlacementYawStep(
+                8.0D, 10.0D
+        ));
+        assertEquals(10.0D, ShieldSequenceController.currentPlacementYawStep(
+                Double.NaN, 10.0D
+        ));
+    }
+
+    @Test
+    void rawMovementInvalidatesArmedActionsButVanillaSendPositionDoesNot() {
+        assertTrue(ShieldSequenceController.shouldInvalidateForUnexpectedMovement(
+                false, true, ShieldSequenceController.State.WAITING_FOR_ATTACK_INPUT
+        ));
+        assertTrue(ShieldSequenceController.shouldInvalidateForUnexpectedMovement(
+                false, true, ShieldSequenceController.State.WAITING_FOR_WEB_INPUT
+        ));
+        assertFalse(ShieldSequenceController.shouldInvalidateForUnexpectedMovement(
+                true, true, ShieldSequenceController.State.WAITING_FOR_WEB_INPUT
+        ));
+        assertFalse(ShieldSequenceController.shouldInvalidateForUnexpectedMovement(
+                false, false, ShieldSequenceController.State.WAITING_FOR_WEB_INPUT
+        ));
+        assertFalse(ShieldSequenceController.shouldInvalidateForUnexpectedMovement(
+                false, true, ShieldSequenceController.State.IDLE
+        ));
+    }
+
+    @Test
+    void unexpectedMovementStopsReentrantActionsAndRestoresAtASafeHeadBoundary() {
+        assertTrue(ShieldSequenceController.actionContinuationAllowed(false, 7L, 7L));
+        assertFalse(ShieldSequenceController.actionContinuationAllowed(true, 7L, 7L));
+        assertFalse(ShieldSequenceController.actionContinuationAllowed(false, 7L, 8L));
+        assertFalse(ShieldSequenceController.shouldRefreshUnexpectedMovementGate(true, true));
+        assertTrue(ShieldSequenceController.shouldRefreshUnexpectedMovementGate(false, true));
+        assertTrue(ShieldSequenceController.shouldRefreshUnexpectedMovementGate(true, false));
+
+        assertFalse(ShieldSequenceController.shouldRunUnexpectedMovementRestore(
+                true,
+                ShieldSequenceController.State.WAITING_TO_RESTORE,
+                100L,
+                100L,
+                11L,
+                12L
+        ));
+        assertTrue(ShieldSequenceController.shouldRunUnexpectedMovementRestore(
+                true,
+                ShieldSequenceController.State.WAITING_TO_RESTORE,
+                100L,
+                100L,
+                12L,
+                12L
+        ));
+        assertFalse(ShieldSequenceController.shouldRunUnexpectedMovementRestore(
+                false,
+                ShieldSequenceController.State.WAITING_TO_RESTORE,
+                100L,
+                100L,
+                12L,
+                12L
+        ));
+        assertFalse(ShieldSequenceController.shouldRunUnexpectedMovementRestore(
+                true,
+                ShieldSequenceController.State.WAITING_FOR_ATTACK_INPUT,
+                100L,
+                100L,
+                12L,
+                12L
+        ));
     }
 }

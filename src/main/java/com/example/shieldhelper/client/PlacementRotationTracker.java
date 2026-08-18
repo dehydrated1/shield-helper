@@ -13,11 +13,13 @@ import java.util.TreeSet;
  * newly attempted baselines remain possible.
  */
 final class PlacementRotationTracker {
+    private static final int MAX_POSSIBLE_PLACEMENT_BASELINES = 4_096;
     private static Object connection;
     private static float lastYaw;
     private static float lastPitch;
     private static double latestYawStep = Double.NaN;
     private static boolean rotatedSincePlacement;
+    private static boolean placementHistoryOverflowed;
     private static final NavigableSet<Double> possiblePlacementYawSteps = new TreeSet<>();
 
     private PlacementRotationTracker() {
@@ -65,7 +67,18 @@ final class PlacementRotationTracker {
             // immediate place check rejects it, the old baseline and rotated
             // state survive. Retaining both possibilities prevents either branch
             // from permitting a later equal-delta helper placement.
-            possiblePlacementYawSteps.add(Math.abs(latestYawStep));
+            double candidate = Math.abs(latestYawStep);
+            if (!possiblePlacementYawSteps.contains(candidate)
+                    && possiblePlacementYawSteps.size()
+                    >= MAX_POSSIBLE_PLACEMENT_BASELINES) {
+                // Never evict one possible Grim baseline and then accidentally
+                // repeat it. Once ambiguity grows beyond the bounded history,
+                // retain only Grim's unconditional <=2-degree safe path.
+                placementHistoryOverflowed = true;
+                possiblePlacementYawSteps.clear();
+            } else if (!placementHistoryOverflowed) {
+                possiblePlacementYawSteps.add(candidate);
+            }
         }
     }
 
@@ -74,11 +87,20 @@ final class PlacementRotationTracker {
         if (player == null || player.connection == null || connection != player.connection) {
             return true;
         }
+        if (placementHistoryOverflowed) {
+            return isUnconditionallySafeYawStep(candidateYawStep);
+        }
         return isSafeAgainstPossibleBaselines(
                 possiblePlacementYawSteps,
                 candidateYawStep,
                 mouseStep
         );
+    }
+
+    static double latestPublishedYawStep(LocalPlayer player) {
+        return player != null && player.connection != null && connection == player.connection
+                ? latestYawStep
+                : Double.NaN;
     }
 
     static boolean isSafeAgainstPossibleBaselines(NavigableSet<Double> possibleBaselines,
@@ -105,12 +127,17 @@ final class PlacementRotationTracker {
 
     static double movementYawStep(float previousSentYaw, float sentYaw) {
         return Float.isFinite(previousSentYaw) && Float.isFinite(sentYaw)
-                ? Math.abs((double) sentYaw - previousSentYaw)
+                ? Math.abs((double) (sentYaw - previousSentYaw))
                 : Double.NaN;
     }
 
     static boolean tracksPlacement(boolean passenger) {
         return !passenger;
+    }
+
+    static boolean isUnconditionallySafeYawStep(double candidateYawStep) {
+        return Double.isFinite(candidateYawStep)
+                && Math.abs(candidateYawStep) <= 2.0D;
     }
 
     private static void resetForConnection(Object currentConnection,
@@ -123,6 +150,7 @@ final class PlacementRotationTracker {
         lastPitch = initialPitch;
         latestYawStep = Double.NaN;
         rotatedSincePlacement = false;
+        placementHistoryOverflowed = false;
         possiblePlacementYawSteps.clear();
     }
 }

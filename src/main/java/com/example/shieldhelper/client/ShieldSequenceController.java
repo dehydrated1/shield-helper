@@ -3,18 +3,29 @@ package com.example.shieldhelper.client;
 import com.example.shieldhelper.ShieldHelperMod;
 import com.example.shieldhelper.config.ShieldHelperConfig;
 import com.example.shieldhelper.mixin.ClientInputAccessor;
+import com.example.shieldhelper.mixin.BlockStatePredictionHandlerAccessor;
+import com.example.shieldhelper.mixin.ClientLevelPredictionAccessor;
 import com.example.shieldhelper.mixin.LocalPlayerPacketStateAccessor;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.multiplayer.MultiPlayerGameMode;
+import net.minecraft.client.multiplayer.prediction.BlockStatePredictionHandler;
 import net.minecraft.client.player.LocalPlayer;
 import net.minecraft.core.BlockPos;
+import net.minecraft.core.Holder;
 import net.minecraft.core.component.DataComponents;
+import net.minecraft.network.Connection;
 import net.minecraft.network.protocol.game.ServerboundMovePlayerPacket;
+import net.minecraft.network.protocol.Packet;
+import net.minecraft.network.protocol.game.ServerboundAttackPacket;
+import net.minecraft.network.protocol.game.ServerboundSwingPacket;
+import net.minecraft.network.protocol.game.ServerboundUseItemOnPacket;
 import net.minecraft.tags.ItemTags;
 import net.minecraft.world.InteractionHand;
 import net.minecraft.world.InteractionResult;
 import net.minecraft.world.entity.Entity;
+import net.minecraft.world.entity.EquipmentSlot;
 import net.minecraft.world.entity.LivingEntity;
+import net.minecraft.world.entity.ai.attributes.Attribute;
 import net.minecraft.world.entity.player.Inventory;
 import net.minecraft.world.entity.player.Input;
 import net.minecraft.world.entity.player.Player;
@@ -30,6 +41,7 @@ import net.minecraft.world.phys.Vec3;
 import net.minecraft.world.phys.Vec2;
 
 import java.util.Objects;
+import java.util.Set;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
 
@@ -43,6 +55,46 @@ public final class ShieldSequenceController {
     private static final double WEB_ROTATION_TOLERANCE_DEGREES = 0.75D;
     private static final float MAX_WEB_YAW_STEP_DEGREES = 30.0F;
     private static final float MAX_WEB_PITCH_STEP_DEGREES = 20.0F;
+    private static final Set<String> MOVEMENT_AFFECTING_ATTRIBUTE_PATHS = Set.of(
+            "explosion_knockback_resistance",
+            "flying_speed",
+            "gravity",
+            "jump_strength",
+            "knockback_resistance",
+            "movement_efficiency",
+            "movement_speed",
+            "scale",
+            "sneaking_speed",
+            "step_height",
+            "water_movement_efficiency"
+    );
+    private static final Set<String> KNOWN_NON_MOVEMENT_ATTRIBUTE_PATHS = Set.of(
+            "armor",
+            "armor_toughness",
+            "attack_damage",
+            "attack_knockback",
+            "attack_speed",
+            "block_break_speed",
+            "block_interaction_range",
+            "burning_time",
+            "entity_interaction_range",
+            "fall_damage_multiplier",
+            "follow_range",
+            "luck",
+            "max_absorption",
+            "max_health",
+            "mining_efficiency",
+            "oxygen_bonus",
+            "safe_fall_distance",
+            "spawn_reinforcements_chance",
+            "submerged_mining_speed",
+            "sweeping_damage_ratio",
+            "tempt_range",
+            "waypoint_receive_range",
+            "waypoint_transmit_range"
+    );
+    private static final ThreadLocal<ServerboundMovePlayerPacket> VANILLA_MOVEMENT_PACKET =
+            new ThreadLocal<>();
 
     private static ShieldSequenceController activeController;
 
@@ -98,6 +150,10 @@ public final class ShieldSequenceController {
     private boolean latencyCompensationEnabled;
     private LatencyCompensation.Profile latencyProfile = LatencyCompensation.profile(0, 0, 0);
     private boolean webPacketSentThisAction;
+    private boolean attackPacketSentThisAction;
+    private boolean attackSwingSentThisAction;
+    private long movementInvalidationGeneration;
+    private boolean unexpectedMovementInvalidationPending;
     private int webPacketSequenceThisAction = -1;
     private int firstWebPredictionSequence = -1;
     private boolean firstWebPredictionAcknowledged;
@@ -142,6 +198,9 @@ public final class ShieldSequenceController {
 
         LocalPlayer clientPlayer = this.minecraft.player;
         ItemStack mainHandStack = clientPlayer.getMainHandItem();
+        if (hasMovementAffectingMainHandModifiers(mainHandStack)) {
+            return false;
+        }
         boolean holdingSword = mainHandStack.is(ItemTags.SWORDS);
         boolean holdingMace = mainHandStack.getItem() instanceof MaceItem;
         int axeSlot = findItem(clientPlayer, false);
@@ -170,6 +229,7 @@ public final class ShieldSequenceController {
             this.allowNextOuterAttackSwing = this.attackAwaitingMovementReset;
             this.suppressNextOuterAttackSwing = !this.allowNextOuterAttackSwing;
         } catch (RuntimeException exception) {
+            sendMissingAttackSwing(clientPlayer, exception);
             abortSequence();
             this.allowNextOuterAttackSwing = false;
             this.suppressNextOuterAttackSwing = true;
@@ -274,6 +334,27 @@ public final class ShieldSequenceController {
         }
         try {
             long now = System.nanoTime();
+            if (shouldRunUnexpectedMovementRestore(
+                    controller.unexpectedMovementInvalidationPending,
+                    controller.state,
+                    now,
+                    controller.readyAtNanos,
+                    controller.movementTick,
+                    controller.readyAfterMovementTick
+            )) {
+                // Cleanup must not depend on the feature still being enabled or
+                // on the combat target remaining valid. The unexpected movement
+                // gate has already waited through its required tick boundaries;
+                // restoring here is pre-physics and cannot become a post-flying
+                // carried-item packet.
+                if (controller.minecraft.gameMode == controller.gameMode) {
+                    controller.executeRestore();
+                } else {
+                    controller.unexpectedMovementInvalidationPending = false;
+                    controller.finishSequence();
+                }
+                return;
+            }
             ShieldHelperConfig config = ShieldHelperConfig.get();
             boolean immediateFirstAttack = usesImmediateFirstAttack(
                     config.blatantMode,
@@ -381,6 +462,7 @@ public final class ShieldSequenceController {
                 }
             }
         } catch (RuntimeException exception) {
+            controller.sendMissingAttackSwing(player, exception);
             controller.abortSequence();
             ShieldHelperMod.LOGGER.warn("Shield Helper pre-physics attack failed.", exception);
         }
@@ -405,7 +487,81 @@ public final class ShieldSequenceController {
         return blocksManualUse(client);
     }
 
-    public static void onOutboundUseItemOn(int sequence) {
+    public static void beforeUseItemOnPrediction(LocalPlayer player,
+                                                  InteractionHand hand,
+                                                  BlockHitResult hitResult) {
+        PredictedSupportTracker.captureBeforePrediction(player, hand, hitResult);
+    }
+
+    public static void onPredictedBlockStateRetained(
+            LocalPlayer player,
+            BlockStatePredictionHandler predictionHandler,
+            int sequence,
+            BlockPos position
+    ) {
+        PredictedSupportTracker.captureRetainedPosition(
+                player,
+                predictionHandler,
+                sequence,
+                position
+        );
+    }
+
+    public static void onPredictionStarted(
+            LocalPlayer player,
+            BlockStatePredictionHandler predictionHandler,
+            int sequence
+    ) {
+        PredictedSupportTracker.markPredictionStarted(
+                player,
+                predictionHandler,
+                sequence
+        );
+    }
+
+    public static void onOutboundPacket(Connection sourceConnection, Packet<?> packet) {
+        LocalPlayer player = Minecraft.getInstance().player;
+        if (sourceConnection == null || player == null || player.connection == null
+                || player.connection.getConnection() != sourceConnection) {
+            return;
+        }
+        if (packet instanceof ServerboundMovePlayerPacket movementPacket) {
+            boolean expectedVanillaMovement =
+                    VANILLA_MOVEMENT_PACKET.get() == movementPacket;
+            if (expectedVanillaMovement) {
+                // One sendPosition call owns at most one flying packet. Consume
+                // the identity immediately so even re-sending the same object is
+                // classified as unexpected on its second Connection callback.
+                VANILLA_MOVEMENT_PACKET.remove();
+            }
+            onOutboundMovement(movementPacket);
+            ShieldSequenceController controller = activeController;
+            if (controller != null && shouldInvalidateForUnexpectedMovement(
+                    expectedVanillaMovement,
+                    controller.sequencePlayer == player,
+                    controller.state
+            )) {
+                controller.deferRestoreAfterUnexpectedMovement();
+            }
+        }
+        if (packet instanceof ServerboundUseItemOnPacket useItemOnPacket) {
+            onOutboundUseItemOn(useItemOnPacket.getSequence(), useItemOnPacket.getHitResult());
+        }
+        if (packet instanceof ServerboundAttackPacket) {
+            onOutboundEntityAttack();
+        }
+        if (packet instanceof ServerboundSwingPacket swingPacket
+                && swingPacket.getHand() == InteractionHand.MAIN_HAND) {
+            onOutboundMainHandSwing();
+        }
+    }
+
+    public static void onOutboundUseItemOn(int sequence, BlockHitResult hitResult) {
+        PredictedSupportTracker.onPlacement(
+                Minecraft.getInstance().player,
+                sequence,
+                hitResult
+        );
         PlacementRotationTracker.onBlockPlacement(Minecraft.getInstance().player);
         ShieldSequenceController controller = activeController;
         if (controller == null || controller.state != State.WAITING_FOR_WEB_INPUT
@@ -414,6 +570,20 @@ public final class ShieldSequenceController {
         }
         controller.webPacketSentThisAction = true;
         controller.webPacketSequenceThisAction = sequence;
+    }
+
+    private static void onOutboundEntityAttack() {
+        ShieldSequenceController controller = activeController;
+        if (controller != null && controller.syntheticAttack) {
+            controller.attackPacketSentThisAction = true;
+        }
+    }
+
+    private static void onOutboundMainHandSwing() {
+        ShieldSequenceController controller = activeController;
+        if (controller != null && controller.attackPacketSentThisAction) {
+            controller.attackSwingSentThisAction = true;
+        }
     }
 
     public static void onOutboundMovement(ServerboundMovePlayerPacket packet) {
@@ -430,7 +600,48 @@ public final class ShieldSequenceController {
         );
     }
 
+    public static void beginVanillaMovementSend(Packet<?> packet) {
+        if (packet instanceof ServerboundMovePlayerPacket movementPacket) {
+            VANILLA_MOVEMENT_PACKET.set(movementPacket);
+        }
+    }
+
+    public static void endVanillaMovementSend(Packet<?> packet) {
+        if (VANILLA_MOVEMENT_PACKET.get() == packet) {
+            VANILLA_MOVEMENT_PACKET.remove();
+        }
+    }
+
+    static boolean shouldInvalidateForUnexpectedMovement(boolean vanillaMovementSend,
+                                                         boolean matchingSequencePlayer,
+                                                         State state) {
+        return !vanillaMovementSend && matchingSequencePlayer
+                && state != null && state != State.IDLE;
+    }
+
+    static boolean shouldRunUnexpectedMovementRestore(boolean invalidationPending,
+                                                       State state,
+                                                       long now,
+                                                       long readyAtNanos,
+                                                       long movementTick,
+                                                       long readyAfterMovementTick) {
+        return invalidationPending && state == State.WAITING_TO_RESTORE
+                && transitionReady(
+                false,
+                now,
+                readyAtNanos,
+                movementTick,
+                readyAfterMovementTick
+        );
+    }
+
+    static boolean shouldRefreshUnexpectedMovementGate(boolean invalidationPending,
+                                                       boolean passenger) {
+        return !invalidationPending || !passenger;
+    }
+
     public static void onBlockChangedAck(int sequence) {
+        PredictedSupportTracker.acknowledge(Minecraft.getInstance().player, sequence);
         ShieldSequenceController controller = activeController;
         if (controller == null || !controller.latencyCompensationEnabled
                 || controller.webAttempt != 2
@@ -537,6 +748,7 @@ public final class ShieldSequenceController {
 
             advanceReady(now);
         } catch (RuntimeException exception) {
+            sendMissingAttackSwing(this.minecraft.player, exception);
             abortSequence();
             ShieldHelperMod.LOGGER.warn("Shield Helper tick sequence failed.", exception);
         }
@@ -604,6 +816,9 @@ public final class ShieldSequenceController {
         }
         this.webPacketSentThisAction = false;
         this.webPacketSequenceThisAction = -1;
+        this.attackPacketSentThisAction = false;
+        this.attackSwingSentThisAction = false;
+        this.unexpectedMovementInvalidationPending = false;
         this.firstWebPredictionSequence = -1;
         this.firstWebPredictionAcknowledged = false;
         this.firstWebServerConfirmed = false;
@@ -687,7 +902,11 @@ public final class ShieldSequenceController {
         if (player != null) {
             // Minecraft can clear its local use flag before this deferred step
             // while the server still considers the shield/item active.
+            long generation = this.movementInvalidationGeneration;
             this.gameMode.releaseUsingItem(player);
+            if (!actionContinuationAllowed(generation)) {
+                return;
+            }
             // The modern client tick-end packet closes this release tick even
             // while stationary; do not manufacture a zero-distance position.
         }
@@ -771,16 +990,45 @@ public final class ShieldSequenceController {
                 return;
             }
 
-            attack(player, this.target);
+            boolean holdPublishedRotation = holdsPublishedRotationForImmediateFirst(
+                    usesSilentAim(config),
+                    interceptedInline
+            );
+            if (holdPublishedRotation) {
+                // This attack will be checked against the following movement.
+                // A delayed aggressive hit no longer belongs to the original
+                // click's live camera, so keep the exact ray validated above.
+                SilentRotation.set(
+                        publishedRotation.yaw(),
+                        publishedRotation.pitch(),
+                        this
+                );
+            }
+            if (!attack(player, this.target)) {
+                return;
+            }
             if (shouldSendImmediateFirstSwing(this.firstAttackRunsInsideInterceptedClick)) {
                 // A released-use path can defer this branch beyond the original
                 // Minecraft.startAttack call, so it must provide its own swing.
-                player.swing(InteractionHand.MAIN_HAND);
+                if (!sendAttackSwing(player)) {
+                    return;
+                }
             }
             // Inline, Minecraft.startAttack supplies the normal swing after the
             // intercepted gameMode.attack returns; duplicating it would send two.
             finishAttackStage(AttackStage.FIRST, axeSlot, config, now);
-            primeFastStunRotation(player, config);
+            if (holdPublishedRotation) {
+                // finishAttackStage can transition directly to restore when stun
+                // is disabled. The queued first hit still owns this rotation until
+                // its movement boundary in either state.
+                SilentRotation.set(
+                        publishedRotation.yaw(),
+                        publishedRotation.pitch(),
+                        this
+                );
+            } else {
+                primeFastStunRotation(player, config);
+            }
             return;
         }
 
@@ -811,6 +1059,13 @@ public final class ShieldSequenceController {
                 this.target.getBoundingBox(),
                 publishedRotation,
                 attackReach(player, config)
+        )
+                && currentVisibleAttackRayIsSafe(
+                usesSilentAim(config),
+                this.lastPublishedEyePosition,
+                this.target.getBoundingBox(),
+                new RotationMath.Rotation(player.getYRot(), player.getXRot()),
+                attackReach(player, config)
         );
         if (!fastRotationReady) {
             // A moving target can leave the one-tick fast ray. Preserve the web
@@ -825,8 +1080,9 @@ public final class ShieldSequenceController {
         // The first hit already published a target-valid rotation. Reuse it on
         // the next client tick instead of starting another three-tick aiming
         // handshake, keeping the extra stun click within one 50 ms tick.
-        attack(player, this.target);
-        player.swing(InteractionHand.MAIN_HAND);
+        if (!attack(player, this.target) || !sendAttackSwing(player)) {
+            return;
+        }
         finishAttackStage(AttackStage.STUN, secondarySlot, config, now);
     }
 
@@ -965,6 +1221,12 @@ public final class ShieldSequenceController {
                 target.getBoundingBox(),
                 publishedRotation,
                 attackReach(player, config)
+        ) && currentVisibleAttackRayIsSafe(
+                usesSilentAim(config),
+                this.lastPublishedEyePosition,
+                target.getBoundingBox(),
+                new RotationMath.Rotation(player.getYRot(), player.getXRot()),
+                attackReach(player, config)
         );
     }
 
@@ -975,18 +1237,30 @@ public final class ShieldSequenceController {
             return;
         }
 
-        AttackStage completedStage = this.attackStage;
-        int completedSlot = this.attackSlot;
-        attack(player, target);
-        player.swing(InteractionHand.MAIN_HAND);
-        clearAttackAim();
+        try {
+            AttackStage completedStage = this.attackStage;
+            int completedSlot = this.attackSlot;
+            if (!attack(player, target) || !sendAttackSwing(player)) {
+                return;
+            }
+            clearAttackAim();
 
-        long now = System.nanoTime();
-        finishAttackStage(completedStage, completedSlot, config, now);
+            long now = System.nanoTime();
+            finishAttackStage(completedStage, completedSlot, config, now);
+        } catch (RuntimeException exception) {
+            // VanillaWebInteraction owns this callback and catches its failure
+            // internally, so repair a packet-sent-but-not-swung attack here
+            // before that outer boundary cancels the staged action.
+            sendMissingAttackSwing(player, exception);
+            throw exception;
+        }
     }
 
     private void finishAttackStage(AttackStage completedStage, int completedSlot,
                                    ShieldHelperConfig config, long now) {
+        if (this.unexpectedMovementInvalidationPending) {
+            return;
+        }
         if (completedStage == AttackStage.FIRST) {
             ShieldHelperRuntime.triggerCooldownTicks = Math.max(0, config.attackCooldownTicks);
             if (config.stunning) {
@@ -1219,6 +1493,9 @@ public final class ShieldSequenceController {
     private boolean scheduleSecondWeb(LocalPlayer player, ShieldHelperConfig config, long now,
                                       BlockPos excludedWebPos, BlockPos attemptedWebPos,
                                       boolean interactionSent) {
+        if (this.unexpectedMovementInvalidationPending) {
+            return false;
+        }
         boolean validContext = canContinueForWeb(player, this.target, config);
         if (!shouldScheduleSecondWeb(this.doubleWebRequested, this.webAttempt, validContext)) {
             return false;
@@ -1483,6 +1760,7 @@ public final class ShieldSequenceController {
                                    ShieldHelperConfig config) {
         boolean interactionSent = false;
         boolean placementRecorded = false;
+        int predictionSequenceBefore = Integer.MIN_VALUE;
         WebPlacementPlanner.Plan attemptedPlan = null;
         try {
             LocalPlayer currentPlayer = this.minecraft.player;
@@ -1519,11 +1797,16 @@ public final class ShieldSequenceController {
                         this.webUseAwaitingMovementReset = true;
                         // Set this before the call so even an exception after the
                         // interaction packet cannot trigger an immediate slot restore.
+                        predictionSequenceBefore = currentPredictionSequence();
+                        long generation = this.movementInvalidationGeneration;
                         InteractionResult result = this.gameMode.useItemOn(
                                 currentPlayer,
                                 InteractionHand.MAIN_HAND,
                                 actualHit
                         );
+                        if (!actionContinuationAllowed(generation)) {
+                            return;
+                        }
                         interactionSent = this.webPacketSentThisAction;
                         if (interactionSent) {
                             recordSentWeb(attemptedPlan);
@@ -1541,7 +1824,11 @@ public final class ShieldSequenceController {
             }
 
             if (swing) {
+                long generation = this.movementInvalidationGeneration;
                 currentPlayer.swing(InteractionHand.MAIN_HAND);
+                if (!actionContinuationAllowed(generation)) {
+                    return;
+                }
             }
             this.webPlan = null;
             if (scheduleSecondWeb(
@@ -1562,6 +1849,13 @@ public final class ShieldSequenceController {
             advanceReady(System.nanoTime());
         } catch (RuntimeException exception) {
             interactionSent = interactionSent || this.webPacketSentThisAction;
+            if (rollsBackSkippedPrediction(
+                    predictionSequenceBefore,
+                    currentPredictionSequence(),
+                    interactionSent
+            )) {
+                rollbackPredictionSequence(predictionSequenceBefore);
+            }
             if (interactionSent && !placementRecorded) {
                 recordSentWeb(attemptedPlan);
             }
@@ -1584,21 +1878,55 @@ public final class ShieldSequenceController {
         }
     }
 
+    private int currentPredictionSequence() {
+        if (this.minecraft.level == null) {
+            return Integer.MIN_VALUE;
+        }
+        var handler = ((ClientLevelPredictionAccessor) this.minecraft.level)
+                .shieldhelper$getBlockStatePredictionHandler();
+        return ((BlockStatePredictionHandlerAccessor) handler)
+                .shieldhelper$getCurrentSequenceNumber();
+    }
+
+    private void rollbackPredictionSequence(int sequence) {
+        if (this.minecraft.level == null || sequence < 0) {
+            return;
+        }
+        var handler = ((ClientLevelPredictionAccessor) this.minecraft.level)
+                .shieldhelper$getBlockStatePredictionHandler();
+        // Keep vanilla's exact retained positions and our fail-closed support
+        // record until the reused sequence is genuinely sent and acknowledged.
+        // endPredictionsUpTo is cumulative and would also revert earlier valid,
+        // still-unacknowledged placements on a high-ping connection.
+        PredictedSupportTracker.markPredictionUnsent(
+                this.minecraft.player,
+                sequence + 1
+        );
+        ((BlockStatePredictionHandlerAccessor) handler)
+                .shieldhelper$setCurrentSequenceNumber(sequence);
+    }
+
+    static boolean rollsBackSkippedPrediction(int before, int after,
+                                               boolean packetSent) {
+        return !packetSent && before >= 0 && after == before + 1;
+    }
+
     private void recordSentWeb(WebPlacementPlanner.Plan sentPlan) {
         if (sentPlan == null) {
             return;
         }
         this.lastSentWebPlan = sentPlan;
-        this.lastSentWebYawStep = Math.abs(this.preparedWebYawStep);
+        this.lastSentWebYawStep = Math.abs(currentPlacementYawStep());
     }
 
     private boolean isCurrentPlacementRotationSafe(WebPlacementPlanner.Plan candidate) {
         double mouseStep = RotationMath.mouseStepDegrees(
                 this.minecraft.options.sensitivity().get()
         );
+        double currentYawStep = currentPlacementYawStep();
         if (!PlacementRotationTracker.isPlacementYawStepSafe(
                 this.sequencePlayer,
-                this.preparedWebYawStep,
+                currentYawStep,
                 mouseStep
         )) {
             return false;
@@ -1608,9 +1936,21 @@ public final class ShieldSequenceController {
                 && distinctWebGeometry(candidate, this.lastSentWebPlan)
                 && isPlacementYawStepSafe(
                 this.lastSentWebYawStep,
-                this.preparedWebYawStep,
+                currentYawStep,
                 mouseStep
         );
+    }
+
+    private double currentPlacementYawStep() {
+        return currentPlacementYawStep(
+                PlacementRotationTracker.latestPublishedYawStep(this.sequencePlayer),
+                this.preparedWebYawStep
+        );
+    }
+
+    static double currentPlacementYawStep(double trackedYawStep,
+                                          double preparedYawStep) {
+        return Double.isFinite(trackedYawStep) ? trackedYawStep : preparedYawStep;
     }
 
     private boolean refreshWebPlanIfNeeded(LocalPlayer player, LivingEntity target,
@@ -1726,6 +2066,9 @@ public final class ShieldSequenceController {
     }
 
     private void finishWebWithoutPlacement(ShieldHelperConfig config, long now) {
+        if (this.unexpectedMovementInvalidationPending) {
+            return;
+        }
         VanillaWebInteraction.stop(this);
         this.webPlan = null;
         if (scheduleSecondWeb(this.minecraft.player, config, now, null)) {
@@ -1739,6 +2082,9 @@ public final class ShieldSequenceController {
     }
 
     private void finishAfterWeb(ShieldHelperConfig config, long now, int movementTicks) {
+        if (this.unexpectedMovementInvalidationPending) {
+            return;
+        }
         int targetSlot = config.switchBackAfterAttack ? this.originalSlot : this.restoreSlot;
         int restoreDelay = config.switchBackAfterAttack
                 ? delayRange(
@@ -1752,6 +2098,9 @@ public final class ShieldSequenceController {
     }
 
     private void restoreOrStop(ShieldHelperConfig config, long now) {
+        if (this.unexpectedMovementInvalidationPending) {
+            return;
+        }
         this.restoreSlot = config.switchBackAfterAttack
                 ? this.originalSlot
                 : Inventory.NOT_FOUND_INDEX;
@@ -1770,14 +2119,60 @@ public final class ShieldSequenceController {
 
     private void executeRestore() {
         LocalPlayer player = this.minecraft.player;
+        this.unexpectedMovementInvalidationPending = false;
         this.webUseAwaitingMovementReset = false;
         if (player != null && Inventory.isHotbarSlot(this.restoreSlot)) {
             selectSlot(player, this.restoreSlot);
+            if (this.unexpectedMovementInvalidationPending) {
+                // A foreign packet hook interrupted the restore send itself.
+                // Its callback installed a fresh safe boundary; do not erase it.
+                return;
+            }
         }
         finishSequence();
     }
 
+    private void deferRestoreAfterUnexpectedMovement() {
+        LocalPlayer player = this.minecraft.player;
+        if (!shouldRefreshUnexpectedMovementGate(
+                this.unexpectedMovementInvalidationPending,
+                player != null && player.isPassenger()
+        )) {
+            // Passenger look packets are a normal LocalPlayer.tick path that does
+            // not pass through sendPosition. The first one invalidates the action,
+            // but repeating it every mounted tick must not move the cleanup gate
+            // forever and lock manual controls until dismount.
+            return;
+        }
+        this.movementInvalidationGeneration++;
+        this.unexpectedMovementInvalidationPending = true;
+        VanillaWebInteraction.stop(this);
+        clearAttackAim();
+        restoreFastStunMovementInternal(player);
+        SilentRotation.stop(this);
+        this.webPlan = null;
+        this.webRotationReady = false;
+        this.attackAwaitingMovementReset = false;
+        this.webUseAwaitingMovementReset = false;
+        this.restoreSlot = Inventory.isHotbarSlot(this.originalSlot)
+                ? this.originalSlot
+                : Inventory.NOT_FOUND_INDEX;
+        // The unexpected packet itself is already after the last tick boundary.
+        // Wait through one complete normal movement/CLIENT_TICK_END, then restore
+        // on the following tick so this callback never emits a post-movement slot.
+        transitionAfterMovementTicks(
+                State.WAITING_TO_RESTORE,
+                0,
+                System.nanoTime(),
+                2
+        );
+    }
+
     private void transition(State nextState, int delayMillis, long now) {
+        if (this.unexpectedMovementInvalidationPending
+                && nextState != State.WAITING_TO_RESTORE) {
+            return;
+        }
         this.state = nextState;
         this.readyAtNanos = deadline(now, delayMillis);
         this.readyAfterMovementTick = this.movementTick;
@@ -1789,6 +2184,10 @@ public final class ShieldSequenceController {
 
     private void transitionAfterMovementTicks(State nextState, int delayMillis, long now,
                                               int movementTicks) {
+        if (this.unexpectedMovementInvalidationPending
+                && nextState != State.WAITING_TO_RESTORE) {
+            return;
+        }
         this.state = nextState;
         this.readyAtNanos = deadline(now, delayMillis);
         this.readyAfterMovementTick = this.movementTick + Math.max(1, movementTicks);
@@ -1974,8 +2373,14 @@ public final class ShieldSequenceController {
                 || !Float.isFinite(currentYaw) || !Float.isFinite(currentPitch)) {
             return previousPublishedStep;
         }
-        double yawStep = Math.abs(RotationMath.wrapDegrees(currentYaw - previousYaw));
-        double pitchStep = Math.abs(currentPitch - previousPitch);
+        // DuplicateRotPlace compares the raw yaw delta carried by Minecraft's
+        // movement packets. Do not wrap across +/-180 here: a regular-mode
+        // camera turn from 170 to -170 is a raw 340-degree packet delta to
+        // Grim even though both directions are only 20 degrees apart.
+        // Grim performs this subtraction in float precision before widening it.
+        // Mirror that exactly, including at Minecraft's legal unbounded yaws.
+        double yawStep = Math.abs((double) (currentYaw - previousYaw));
+        double pitchStep = Math.abs((double) (currentPitch - previousPitch));
         return yawStep > 1.0E-7D || pitchStep > 1.0E-7D
                 ? yawStep
                 : previousPublishedStep;
@@ -2028,6 +2433,11 @@ public final class ShieldSequenceController {
     static boolean canSendImmediateFirstAttack(boolean interceptedInline,
                                                boolean publishedRayReady) {
         return interceptedInline || publishedRayReady;
+    }
+
+    static boolean holdsPublishedRotationForImmediateFirst(boolean silentAim,
+                                                            boolean interceptedInline) {
+        return silentAim && !interceptedInline;
     }
 
     static boolean refreshesFirstAttackTickStartRange(long sequenceStartMovementTick,
@@ -2133,6 +2543,7 @@ public final class ShieldSequenceController {
     private boolean canAttackTarget(LocalPlayer player, Entity attackedEntity,
                                     ShieldHelperConfig config) {
         return player != null && attackedEntity != null
+                && attackedEntity != player
                 && !attackedEntity.isRemoved()
                 && attackedEntity.isAlive()
                 && attackedEntity.level() == this.minecraft.level
@@ -2180,6 +2591,9 @@ public final class ShieldSequenceController {
 
         for (int slot = 0; slot < Inventory.getSelectionSize(); slot++) {
             ItemStack stack = player.getInventory().getItem(slot);
+            if (hasMovementAffectingMainHandModifiers(stack)) {
+                continue;
+            }
             if (lookForMace) {
                 if (stack.getItem() instanceof MaceItem) {
                     return slot;
@@ -2193,7 +2607,8 @@ public final class ShieldSequenceController {
 
     private static boolean isItemInSlot(LocalPlayer player, int slot, Item expectedItem) {
         return player != null && expectedItem != null && Inventory.isHotbarSlot(slot)
-                && player.getInventory().getItem(slot).getItem() == expectedItem;
+                && player.getInventory().getItem(slot).getItem() == expectedItem
+                && !hasMovementAffectingMainHandModifiers(player.getInventory().getItem(slot));
     }
 
     private static int findHotbarCobweb(LocalPlayer player) {
@@ -2226,7 +2641,47 @@ public final class ShieldSequenceController {
 
     private static boolean isCobwebInSlot(LocalPlayer player, int slot) {
         return player != null && Inventory.isHotbarSlot(slot)
-                && player.getInventory().getItem(slot).is(Items.COBWEB);
+                && player.getInventory().getItem(slot).is(Items.COBWEB)
+                && !hasMovementAffectingMainHandModifiers(player.getInventory().getItem(slot));
+    }
+
+    static boolean hasMovementAffectingMainHandModifiers(ItemStack stack) {
+        if (stack == null || stack.isEmpty()) {
+            return false;
+        }
+        boolean[] unsafe = {false};
+        // ItemStack's enumerator includes both the attribute-modifiers component
+        // and enchantment-provided modifiers. Reading the component alone misses
+        // custom movement/gravity enchantments used by some servers.
+        try {
+            stack.forEachModifier(EquipmentSlot.MAINHAND, (attribute, modifier) -> {
+                if (isMovementAffectingAttribute(attribute)) {
+                    unsafe[0] = true;
+                }
+            });
+        } catch (RuntimeException ignored) {
+            // A custom modifier that cannot be enumerated reliably is unsafe to
+            // swap post-physics; fail closed instead of risking desynchronization.
+            return true;
+        }
+        return unsafe[0];
+    }
+
+    static boolean isMovementAffectingAttribute(Holder<Attribute> attribute) {
+        if (attribute == null) {
+            return true;
+        }
+        return attribute.unwrapKey()
+                .map(key -> !"minecraft".equals(key.identifier().getNamespace())
+                        || isMovementAffectingAttributePath(key.identifier().getPath()))
+                // A direct/unregistered attribute cannot be mirrored reliably by
+                // the server, so treating it as unsafe is the conservative choice.
+                .orElse(true);
+    }
+
+    static boolean isMovementAffectingAttributePath(String path) {
+        return path == null || MOVEMENT_AFFECTING_ATTRIBUTE_PATHS.contains(path)
+                || !KNOWN_NON_MOVEMENT_ATTRIBUTE_PATHS.contains(path);
     }
 
     private static BlockPos targetFeetBlock(LivingEntity target) {
@@ -2392,8 +2847,8 @@ public final class ShieldSequenceController {
     }
 
     static boolean rotationIntersectsTarget(Vec3 eyePosition, AABB targetBox,
-                                            RotationMath.Rotation rotation,
-                                            double reach) {
+                                             RotationMath.Rotation rotation,
+                                             double reach) {
         if (eyePosition == null || targetBox == null || rotation == null
                 || targetBox.hasNaN() || !Double.isFinite(reach) || reach <= 0.0D
                 || !Float.isFinite(rotation.yaw()) || !Float.isFinite(rotation.pitch())) {
@@ -2408,8 +2863,29 @@ public final class ShieldSequenceController {
         return strictBox.clip(eyePosition, rayEnd).isPresent();
     }
 
+    static boolean currentVisibleAttackRayIsSafe(boolean silentAim,
+                                                  Vec3 publishedEyePosition,
+                                                  AABB targetBox,
+                                                  RotationMath.Rotation visibleRotation,
+                                                  double reach) {
+        // Grim queues an attack until the following movement update. In Regular
+        // mode that update carries the live camera rotation, which can change
+        // after the previously synchronized look. Silent modes keep publishing
+        // their owned rotation, so the visible camera is intentionally irrelevant.
+        return silentAim || rotationIntersectsTarget(
+                publishedEyePosition,
+                targetBox,
+                visibleRotation,
+                reach
+        );
+    }
+
     private boolean selectSlot(LocalPlayer player, int slot) {
-        if (player == null || !Inventory.isHotbarSlot(slot)) {
+        if (this.unexpectedMovementInvalidationPending
+                || player == null || !Inventory.isHotbarSlot(slot)) {
+            return false;
+        }
+        if (hasMovementAffectingMainHandModifiers(player.getInventory().getItem(slot))) {
             return false;
         }
         if (player.getInventory().getSelectedSlot() == slot) {
@@ -2417,29 +2893,124 @@ public final class ShieldSequenceController {
         }
 
         try {
+            long generation = this.movementInvalidationGeneration;
             player.getInventory().setSelectedSlot(slot);
+            if (!actionContinuationAllowed(generation)) {
+                return false;
+            }
             this.ensureHasSentCarriedItem.run();
-            return player.getInventory().getSelectedSlot() == slot;
+            return actionContinuationAllowed(generation)
+                    && player.getInventory().getSelectedSlot() == slot;
         } catch (RuntimeException exception) {
             ShieldHelperMod.LOGGER.warn("Shield Helper failed to switch hotbar slot.", exception);
             return false;
         }
     }
 
-    private void attack(LocalPlayer player, Entity attackedEntity) {
+    private boolean attack(LocalPlayer player, Entity attackedEntity) {
         // Send exactly one entity attack. Queueing another attack-key click can
         // make vanilla start digging the visible block in this same tick.
         this.attackAwaitingMovementReset = true;
+        this.attackPacketSentThisAction = false;
+        this.attackSwingSentThisAction = false;
         this.syntheticAttack = true;
+        long generation = this.movementInvalidationGeneration;
         try {
             this.gameMode.attack(player, attackedEntity);
+        } catch (RuntimeException exception) {
+            if (!this.unexpectedMovementInvalidationPending
+                    && shouldSwingAfterAttackFailure(
+                    this.attackPacketSentThisAction,
+                    this.attackSwingSentThisAction
+            )) {
+                try {
+                    player.swing(InteractionHand.MAIN_HAND);
+                } catch (RuntimeException swingException) {
+                    exception.addSuppressed(swingException);
+                }
+            }
+            throw exception;
         } finally {
             this.syntheticAttack = false;
         }
+        return actionContinuationAllowed(generation);
+    }
+
+    private boolean actionContinuationAllowed(long generation) {
+        return actionContinuationAllowed(
+                this.unexpectedMovementInvalidationPending,
+                generation,
+                this.movementInvalidationGeneration
+        );
+    }
+
+    static boolean actionContinuationAllowed(boolean invalidationPending,
+                                             long actionGeneration,
+                                             long currentGeneration) {
+        return !invalidationPending && actionGeneration == currentGeneration;
+    }
+
+    private boolean sendAttackSwing(LocalPlayer player) {
+        long generation = this.movementInvalidationGeneration;
+        player.swing(InteractionHand.MAIN_HAND);
+        return actionContinuationAllowed(generation);
+    }
+
+    private void sendMissingAttackSwing(LocalPlayer player,
+                                        RuntimeException failure) {
+        if (this.unexpectedMovementInvalidationPending || !shouldSwingAfterAttackFailure(
+                this.attackPacketSentThisAction,
+                this.attackSwingSentThisAction
+        ) || player == null) {
+            return;
+        }
+        try {
+            player.swing(InteractionHand.MAIN_HAND);
+        } catch (RuntimeException swingException) {
+            failure.addSuppressed(swingException);
+        }
+    }
+
+    public static void repairMissingOuterAttackSwing(Minecraft client,
+                                                     LocalPlayer player,
+                                                     RuntimeException failure) {
+        ShieldSequenceController controller = activeController;
+        if (controller == null || failure == null || !shouldRepairOuterAttackSwing(
+                controller.minecraft == client,
+                controller.minecraft.player == player,
+                controller.attackPacketSentThisAction,
+                controller.attackSwingSentThisAction
+        )) {
+            return;
+        }
+        controller.sendMissingAttackSwing(player, failure);
+    }
+
+    static boolean shouldRepairOuterAttackSwing(boolean matchingClient,
+                                                boolean matchingPlayer,
+                                                boolean attackPacketSent,
+                                                boolean swingPacketSent) {
+        return matchingClient && matchingPlayer
+                && shouldSwingAfterAttackFailure(attackPacketSent, swingPacketSent);
+    }
+
+    static boolean shouldSwingAfterAttackFailure(boolean attackPacketSent,
+                                                 boolean swingPacketSent) {
+        return attackPacketSent && !swingPacketSent;
     }
 
     private void abortSequence() {
         LocalPlayer currentPlayer = this.minecraft.player;
+        if (this.unexpectedMovementInvalidationPending) {
+            if (activeController == this
+                    && this.state == State.WAITING_TO_RESTORE
+                    && currentPlayer != null && currentPlayer == this.sequencePlayer) {
+                return;
+            }
+            this.unexpectedMovementInvalidationPending = false;
+            finishSequence();
+            return;
+        }
         if (canRestoreImmediatelyOnAbort(
                 this.attackAwaitingMovementReset,
                 this.webUseAwaitingMovementReset,
@@ -2449,6 +3020,9 @@ public final class ShieldSequenceController {
                 && currentPlayer == this.sequencePlayer
                 && Inventory.isHotbarSlot(this.originalSlot)) {
             selectSlot(currentPlayer, this.originalSlot);
+            if (this.unexpectedMovementInvalidationPending) {
+                return;
+            }
         }
         finishSequence();
     }
@@ -2502,6 +3076,9 @@ public final class ShieldSequenceController {
         this.latencyProfile = LatencyCompensation.profile(0, 0, 0);
         this.webPacketSentThisAction = false;
         this.webPacketSequenceThisAction = -1;
+        this.attackPacketSentThisAction = false;
+        this.attackSwingSentThisAction = false;
+        this.unexpectedMovementInvalidationPending = false;
         this.firstWebPredictionSequence = -1;
         this.firstWebPredictionAcknowledged = false;
         this.firstWebServerConfirmed = false;

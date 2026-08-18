@@ -21,12 +21,28 @@ public abstract class MinecraftUseItemMixin {
         if (!ShieldSequenceController.consumeSuppressedOuterAttackSwing(
                 (Minecraft) (Object) this
         )) {
-            player.swing(hand);
+            try {
+                player.swing(hand);
+            } catch (RuntimeException exception) {
+                ShieldSequenceController.repairMissingOuterAttackSwing(
+                        (Minecraft) (Object) this,
+                        player,
+                        exception
+                );
+                throw exception;
+            }
         }
     }
 
     @Inject(method = "startUseItem", at = @At("HEAD"), cancellable = true)
     private void shieldhelper$blockUseDuringSequence(CallbackInfo callbackInfo) {
+        if (ShieldSequenceController.blocksManualUse((Minecraft) (Object) this)) {
+            callbackInfo.cancel();
+        }
+    }
+
+    @Inject(method = "pickBlockOrEntity", at = @At("HEAD"), cancellable = true)
+    private void shieldhelper$blockPickDuringSequence(CallbackInfo callbackInfo) {
         if (ShieldSequenceController.blocksManualUse((Minecraft) (Object) this)) {
             callbackInfo.cancel();
         }

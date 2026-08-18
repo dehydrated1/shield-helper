@@ -33,6 +33,11 @@ final class PlacementRotationTrackerTest {
     void outboundMovementUsesTheExactRawPacketYawDelta() {
         assertEquals(8.0D, PlacementRotationTracker.movementYawStep(10.0F, 18.0F));
         assertEquals(340.0D, PlacementRotationTracker.movementYawStep(170.0F, -170.0F));
+        assertEquals(
+                PlacementRotationTracker.movementYawStep(1_000_000.0F, 0.01F),
+                PlacementRotationTracker.movementYawStep(1_000_000.0F, 0.02F),
+                "Grim subtracts packet yaws as floats before widening the delta"
+        );
         assertTrue(Double.isNaN(PlacementRotationTracker.movementYawStep(
                 Float.NaN, 10.0F
         )));
@@ -42,5 +47,13 @@ final class PlacementRotationTrackerTest {
     void mountedPlacementsDoNotChangeGrimsDuplicateBaseline() {
         assertFalse(PlacementRotationTracker.tracksPlacement(true));
         assertTrue(PlacementRotationTracker.tracksPlacement(false));
+    }
+
+    @Test
+    void overflowFallsBackToGrimsUnconditionalTwoDegreeSafePath() {
+        assertTrue(PlacementRotationTracker.isUnconditionallySafeYawStep(2.0D));
+        assertTrue(PlacementRotationTracker.isUnconditionallySafeYawStep(-2.0D));
+        assertFalse(PlacementRotationTracker.isUnconditionallySafeYawStep(2.0001D));
+        assertFalse(PlacementRotationTracker.isUnconditionallySafeYawStep(Double.NaN));
     }
 }

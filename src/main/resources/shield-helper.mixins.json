@@ -4,8 +4,11 @@
   "compatibilityLevel": "JAVA_25",
   "mixins": [],
   "client": [
-    "ClientCommonPacketListenerMixin",
+    "BlockStatePredictionHandlerAccessor",
+    "BlockStatePredictionHandlerMixin",
+    "ClientConnectionOutboundMixin",
     "ClientInputAccessor",
+    "ClientLevelPredictionAccessor",
     "ClientPacketListenerPredictionMixin",
     "ClientPlayerInteractionManagerMixin",
     "LocalPlayerSilentRotationMixin",

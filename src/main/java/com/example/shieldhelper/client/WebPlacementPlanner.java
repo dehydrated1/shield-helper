@@ -297,6 +297,9 @@ public final class WebPlacementPlanner {
             if (!isLoadedWorldPos(clickedPos)) {
                 continue;
             }
+            if (PredictedSupportTracker.isUnacknowledgedSupport(player, clickedPos)) {
+                continue;
+            }
 
             BlockState clickedState = this.minecraft.level.getBlockState(clickedPos);
             if (clickedState.canBeReplaced() || clickedState.isAir()) {
@@ -443,7 +446,11 @@ public final class WebPlacementPlanner {
     }
 
     private boolean isValidPlacementHit(LocalPlayer player, BlockHitResult hitResult, BlockPos webPos) {
-        if (!canPlaceCobwebAt(webPos)) {
+        if (player == null || hitResult == null || !canPlaceCobwebAt(webPos)
+                || PredictedSupportTracker.isUnacknowledgedSupport(
+                player,
+                hitResult.getBlockPos()
+        )) {
             return false;
         }
         BlockPos expectedPlacementPos = expectedPlacementPos(hitResult);
