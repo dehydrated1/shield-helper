@@ -9,6 +9,7 @@
     "ClientPacketListenerPredictionMixin",
     "ClientPlayerInteractionManagerMixin",
     "LocalPlayerSilentRotationMixin",
+    "LocalPlayerPacketStateAccessor",
     "LocalPlayerVanillaWebInteractionMixin",
     "MinecraftUseItemMixin",
     "MultiPlayerGameModeSilentRotationMixin"

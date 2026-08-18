@@ -40,6 +40,16 @@ final class ShieldSequenceControllerTest {
         assertTrue(ShieldSequenceController.transitionReady(
                 false, 50L, 50L, 10L, 10L
         ));
+
+        // At LocalPlayer.tick HEAD, movement tick 9 means tick 9 completed and
+        // tick 10 is about to run. The stun can therefore attack before tick 10
+        // physics without collapsing the required prior movement boundary.
+        assertFalse(ShieldSequenceController.transitionReadyForUpcomingMovement(
+                true, 40L, 50L, 8L, 10L
+        ));
+        assertTrue(ShieldSequenceController.transitionReadyForUpcomingMovement(
+                true, 40L, 50L, 9L, 10L
+        ));
     }
 
     @Test
@@ -73,6 +83,91 @@ final class ShieldSequenceControllerTest {
     }
 
     @Test
+    void onlyTheInlineGeneratedAttackOwnsTheOuterVanillaSwing() {
+        assertFalse(ShieldSequenceController.shouldSuppressOuterAttackSwing(
+                true, true, false
+        ));
+        assertTrue(ShieldSequenceController.shouldSuppressOuterAttackSwing(
+                true, false, false
+        ));
+        assertTrue(ShieldSequenceController.shouldSuppressOuterAttackSwing(
+                false, false, true
+        ));
+        assertFalse(ShieldSequenceController.shouldSuppressOuterAttackSwing(
+                false, false, false
+        ));
+    }
+
+    @Test
+    void deferredImmediateFirstAttackRunsOnlyAtPrePhysicsHead() {
+        assertTrue(ShieldSequenceController.shouldRunImmediateFirstAttackBeforePhysics(
+                ShieldSequenceController.State.WAITING_TO_ATTACK,
+                true,
+                false
+        ));
+        assertFalse(ShieldSequenceController.shouldRunImmediateFirstAttackBeforePhysics(
+                ShieldSequenceController.State.WAITING_TO_ATTACK,
+                true,
+                true
+        ));
+        assertFalse(ShieldSequenceController.shouldRunImmediateFirstAttackBeforePhysics(
+                ShieldSequenceController.State.WAITING_TO_ATTACK,
+                false,
+                false
+        ));
+        for (ShieldSequenceController.State state : ShieldSequenceController.State.values()) {
+            if (state != ShieldSequenceController.State.WAITING_TO_ATTACK) {
+                assertFalse(ShieldSequenceController.shouldRunImmediateFirstAttackBeforePhysics(
+                        state,
+                        true,
+                        false
+                ));
+            }
+        }
+    }
+
+    @Test
+    void deferredImmediateFirstAttackStillRequiresAPublishedTargetRay() {
+        assertTrue(ShieldSequenceController.canSendImmediateFirstAttack(true, false));
+        assertTrue(ShieldSequenceController.canSendImmediateFirstAttack(false, true));
+        assertFalse(ShieldSequenceController.canSendImmediateFirstAttack(false, false));
+        assertFalse(ShieldSequenceController.refreshesFirstAttackTickStartRange(10L, 10L));
+        assertTrue(ShieldSequenceController.refreshesFirstAttackTickStartRange(10L, 11L));
+    }
+
+    @Test
+    void attackRestoreWaitsForTheMovementThatClearsItsActionState() {
+        assertTrue(ShieldSequenceController.waitsForAttackMovementBeforeRestore(
+                ShieldSequenceController.State.WAITING_TO_RESTORE,
+                true
+        ));
+        assertFalse(ShieldSequenceController.waitsForAttackMovementBeforeRestore(
+                ShieldSequenceController.State.WAITING_TO_RESTORE,
+                false
+        ));
+        assertFalse(ShieldSequenceController.waitsForAttackMovementBeforeRestore(
+                ShieldSequenceController.State.WAITING_TO_STUN,
+                true
+        ));
+    }
+
+    @Test
+    void pendingSilentActionsKeepTheirPublishedRotationUntilTheNextTick() {
+        assertTrue(ShieldSequenceController.preservesSilentRotationAtTickEnd(
+                ShieldSequenceController.State.WAITING_TO_STUN
+        ));
+        assertTrue(ShieldSequenceController.preservesSilentRotationAtTickEnd(
+                ShieldSequenceController.State.WAITING_FOR_ATTACK_INPUT
+        ));
+        assertTrue(ShieldSequenceController.preservesSilentRotationAtTickEnd(
+                ShieldSequenceController.State.WAITING_FOR_WEB_INPUT
+        ));
+        assertFalse(ShieldSequenceController.preservesSilentRotationAtTickEnd(
+                ShieldSequenceController.State.WAITING_TO_RESTORE
+        ));
+    }
+
+    @Test
     void releasedUseNeedsExactlyOneCleanTickBeforeTheAxeHit() {
         assertEquals(1, ShieldSequenceController.releaseSettleMovementTicks());
     }
@@ -99,6 +194,38 @@ final class ShieldSequenceControllerTest {
         assertFalse(ShieldSequenceController.shouldScheduleSecondWeb(false, 1, true));
         assertFalse(ShieldSequenceController.shouldScheduleSecondWeb(true, 2, true));
         assertFalse(ShieldSequenceController.shouldScheduleSecondWeb(true, 1, false));
+    }
+
+    @Test
+    void secondWebDoesNotTrustAnUnconfirmedFirstPlacementAsSupport() {
+        BlockPos firstWebPos = new BlockPos(2, 64, 3);
+        BlockPos unrelatedSupport = firstWebPos.below();
+
+        assertTrue(ShieldSequenceController.isWebSupportSafeForAttempt(
+                1, firstWebPos, firstWebPos, false
+        ));
+        assertTrue(ShieldSequenceController.isWebSupportSafeForAttempt(
+                2, unrelatedSupport, firstWebPos, false
+        ));
+        assertTrue(ShieldSequenceController.isWebSupportSafeForAttempt(
+                2, firstWebPos, firstWebPos, true
+        ));
+        assertFalse(ShieldSequenceController.isWebSupportSafeForAttempt(
+                2, firstWebPos, firstWebPos, false
+        ));
+
+        assertTrue(ShieldSequenceController.isCobwebSupportTrusted(
+                false, 1, unrelatedSupport, null, false
+        ));
+        assertFalse(ShieldSequenceController.isCobwebSupportTrusted(
+                true, 1, firstWebPos, null, false
+        ));
+        assertFalse(ShieldSequenceController.isCobwebSupportTrusted(
+                true, 2, firstWebPos, firstWebPos, false
+        ));
+        assertTrue(ShieldSequenceController.isCobwebSupportTrusted(
+                true, 2, firstWebPos, firstWebPos, true
+        ));
     }
 
     @Test
@@ -157,6 +284,22 @@ final class ShieldSequenceControllerTest {
         ));
         assertFalse(ShieldSequenceController.rotationIntersectsTarget(
                 eye, target, new RotationMath.Rotation(0.0F, 0.0F), 1.0D
+        ));
+    }
+
+    @Test
+    void customAttackRangeComponentsConservativelyCapSwappedWeaponReach() {
+        assertEquals(1.95D, ShieldSequenceController.conservativeAttackReach(
+                4.5D, 4.0D, Double.NaN, 2.0D
+        ), 0.0001D);
+        assertEquals(2.95D, ShieldSequenceController.conservativeAttackReach(
+                4.5D, 4.0D, 3.5D, 3.0D
+        ), 0.0001D);
+        assertEquals(3.45D, ShieldSequenceController.conservativeAttackReach(
+                4.5D, 4.0D, 3.5D, Double.NaN
+        ), 0.0001D);
+        assertEquals(0.0D, ShieldSequenceController.conservativeAttackReach(
+                Double.NaN, 4.0D, 3.5D, 3.0D
         ));
     }
 

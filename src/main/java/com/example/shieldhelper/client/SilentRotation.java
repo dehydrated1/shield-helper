@@ -68,7 +68,8 @@ public final class SilentRotation {
                 player.yBodyRot,
                 player.yBodyRotO,
                 player.yHeadRot,
-                player.yHeadRotO
+                player.yHeadRotO,
+                yaw
         );
         player.setYRot(yaw);
         player.setXRot(pitch);
@@ -80,16 +81,19 @@ public final class SilentRotation {
     }
 
     public record Snapshot(float yaw, float pitch, float previousYaw, float previousPitch, float bodyYaw,
-                           float previousBodyYaw, float headYaw, float previousHeadYaw) {
+                           float previousBodyYaw, float headYaw, float previousHeadYaw,
+                           float appliedYaw) {
         public void restore(LocalPlayer player) {
-            player.setYRot(this.yaw);
+            float restoredYaw = RotationMath.nearestEquivalentYaw(this.yaw, this.appliedYaw);
+            float revolutionShift = restoredYaw - this.yaw;
+            player.setYRot(restoredYaw);
             player.setXRot(this.pitch);
-            player.yRotO = this.previousYaw;
+            player.yRotO = this.previousYaw + revolutionShift;
             player.xRotO = this.previousPitch;
-            player.yBodyRot = this.bodyYaw;
-            player.yBodyRotO = this.previousBodyYaw;
-            player.yHeadRot = this.headYaw;
-            player.yHeadRotO = this.previousHeadYaw;
+            player.yBodyRot = this.bodyYaw + revolutionShift;
+            player.yBodyRotO = this.previousBodyYaw + revolutionShift;
+            player.yHeadRot = this.headYaw + revolutionShift;
+            player.yHeadRotO = this.previousHeadYaw + revolutionShift;
         }
     }
 }

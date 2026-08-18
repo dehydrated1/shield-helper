@@ -11,19 +11,16 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
 @Mixin(LocalPlayer.class)
 public abstract class LocalPlayerVanillaWebInteractionMixin {
+    @Inject(method = "tick", at = @At("HEAD"))
+    private void shieldhelper$runPrePhysicsAttack(CallbackInfo ci) {
+        ShieldSequenceController.beforePlayerTick((LocalPlayer) (Object) this);
+    }
+
     @Inject(method = "tick", at = @At(value = "INVOKE",
             target = "Lnet/minecraft/client/player/AbstractClientPlayer;tick()V", shift = At.Shift.AFTER))
     private void shieldhelper$runPreMovementActions(CallbackInfo ci) {
         LocalPlayer player = (LocalPlayer) (Object) this;
         ShieldHelperRuntime.beforePlayerMovement(player);
-    }
-
-    @Inject(method = "tick", at = @At(value = "INVOKE",
-            target = "Lnet/minecraft/client/player/LocalPlayer;sendPosition()V"))
-    private void shieldhelper$runBeforeMovementPacket(CallbackInfo ci) {
-        LocalPlayer player = (LocalPlayer) (Object) this;
-        ShieldSequenceController.beforePlayerMovementPacket(player);
-        VanillaWebInteraction.beforeMovementPacket(player);
     }
 
     @Inject(method = "tick", at = @At(value = "INVOKE",

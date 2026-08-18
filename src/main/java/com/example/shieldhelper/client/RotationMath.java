@@ -162,6 +162,13 @@ public final class RotationMath {
         return wrapped;
     }
 
+    public static float nearestEquivalentYaw(float visibleYaw, float referenceYaw) {
+        if (!Float.isFinite(visibleYaw) || !Float.isFinite(referenceYaw)) {
+            return visibleYaw;
+        }
+        return (float) (referenceYaw + wrapDegrees(visibleYaw - referenceYaw));
+    }
+
     private static double mouseMultiplier(double sensitivity) {
         double clampedSensitivity = clamp(sensitivity, 0.0D, 1.0D);
         double base = clampedSensitivity * SENSITIVITY_MULTIPLIER + SENSITIVITY_OFFSET;

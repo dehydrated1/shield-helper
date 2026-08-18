@@ -54,7 +54,9 @@ public final class VanillaWebInteraction {
         }
 
         if (current.inputPrepared) {
-            restorePreparedInput(current);
+            // ClientInput.tick() has already replaced the previous tick's values.
+            // Restoring the older user input here would overwrite that fresh poll.
+            discardPreparedInput(current);
         }
 
         Input input = player.input.keyPresses;
@@ -66,11 +68,11 @@ public final class VanillaWebInteraction {
         current.inputPrepared = true;
         try {
             if (!current.preparation.getAsBoolean()) {
-                cancel(current);
+                cancelPreparedInput(current);
                 return;
             }
         } catch (RuntimeException exception) {
-            cancel(current);
+            cancelPreparedInput(current);
             ShieldHelperMod.LOGGER.warn("Shield Helper failed to prepare vanilla web input.", exception);
             return;
         }
@@ -90,7 +92,7 @@ public final class VanillaWebInteraction {
         inputAccessor.shieldhelper$setMoveVector(moveVector);
     }
 
-    public static void beforeMovementPacket(LocalPlayer player) {
+    public static void executeReadyActionBeforePhysics(LocalPlayer player) {
         Pending current = pending;
         if (current == null || current.player != player || !current.actionReady) {
             return;
@@ -132,7 +134,7 @@ public final class VanillaWebInteraction {
             // 1.21.2+ sends CLIENT_TICK_END immediately after the movement phase.
             // Sending placement, swing, or slot packets here violates vanilla's
             // movement -> tick-end order. Only arm the action; the next tick's
-            // beforeMovementPacket hook performs it with the synchronized rotation.
+            // pre-physics hook performs it with the synchronized rotation and eye.
             current.actionReady = current.synchronization.getAsBoolean();
         } catch (RuntimeException exception) {
             cancel(current);
@@ -164,7 +166,12 @@ public final class VanillaWebInteraction {
             cancel(current);
             ShieldHelperMod.LOGGER.warn("Shield Helper failed to validate vanilla web input.", exception);
         } finally {
-            restorePreparedInput(current);
+            // Keep the corrected input as this tick's canonical previous input.
+            // LocalPlayer.aiStep reads it before ClientInput.tick() on the next
+            // tick (notably for sprint/strafe state), and the keyboard poll then
+            // replaces it naturally. Restoring the visible-input copy here made
+            // physics and the next prediction tick disagree once per rotation.
+            discardPreparedInput(current);
         }
     }
 
@@ -209,6 +216,19 @@ public final class VanillaWebInteraction {
         current.cancellation.run();
     }
 
+    private static void cancelPreparedInput(Pending current) {
+        if (pending != current) {
+            return;
+        }
+        pending = null;
+        SilentRotation.stop(current.holder);
+        // Preparation runs immediately after ClientInput.tick() and before
+        // movement physics. A synchronous preparation failure is the one phase
+        // where restoring the just-captured input is both necessary and safe.
+        restorePreparedInput(current);
+        current.cancellation.run();
+    }
+
     private static boolean hasVanillaSyncContext(Pending current) {
         return current.client.player == current.player
                 && current.client.screen == null
@@ -234,6 +254,12 @@ public final class VanillaWebInteraction {
         current.inputPrepared = false;
     }
 
+    private static void discardPreparedInput(Pending current) {
+        current.originalInput = null;
+        current.originalMoveVector = null;
+        current.inputPrepared = false;
+    }
+
     private static void clear(Pending expected) {
         if (pending != expected) {
             return;
@@ -241,7 +267,10 @@ public final class VanillaWebInteraction {
 
         pending = null;
         SilentRotation.stop(expected.holder);
-        restorePreparedInput(expected);
+        // At every normal clear site, movement physics has already consumed the
+        // corrected vector (and usually its input packet has also been sent).
+        // Leave it in ClientInput until the next vanilla keyboard poll.
+        discardPreparedInput(expected);
     }
 
     private static final class Pending {

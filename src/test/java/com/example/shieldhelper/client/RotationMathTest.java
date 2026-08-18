@@ -112,4 +112,64 @@ final class RotationMathTest {
         assertEquals(1.0F, corrected.moveVector().x, 0.0001F);
         assertEquals(0.0F, corrected.moveVector().y, 0.0001F);
     }
+
+    @Test
+    void restoredCameraUsesTheNearestEquivalentYawRevolution() {
+        assertEquals(370.0F, RotationMath.nearestEquivalentYaw(10.0F, 340.0F), 0.0001F);
+        assertEquals(-10.0F, RotationMath.nearestEquivalentYaw(350.0F, 10.0F), 0.0001F);
+        assertEquals(725.0F, RotationMath.nearestEquivalentYaw(5.0F, 725.0F), 0.0001F);
+        assertTrue(Math.abs(RotationMath.nearestEquivalentYaw(10.0F, 340.0F) - 340.0F)
+                <= 180.0F);
+    }
+
+    @Test
+    void correctsAllEightMovementDirectionsAcrossEightSilentYawOffsets() {
+        for (int strafe = -1; strafe <= 1; strafe++) {
+            for (int forward = -1; forward <= 1; forward++) {
+                if (strafe == 0 && forward == 0) {
+                    continue;
+                }
+                Vec2 originalVector = new Vec2(strafe, forward).normalized();
+                Input originalInput = new Input(
+                        forward > 0,
+                        forward < 0,
+                        strafe > 0,
+                        strafe < 0,
+                        true,
+                        true,
+                        true
+                );
+                double[] desiredWorld = worldDirection(originalVector, 0.0F);
+                for (int yaw = 0; yaw < 360; yaw += 45) {
+                    RotationMath.CorrectedMovement corrected = RotationMath.correctMovement(
+                            originalInput,
+                            originalVector,
+                            0.0F,
+                            yaw
+                    );
+                    double[] correctedWorld = worldDirection(corrected.moveVector(), yaw);
+                    double dot = desiredWorld[0] * correctedWorld[0]
+                            + desiredWorld[1] * correctedWorld[1];
+                    assertTrue(dot > 0.999D, "direction mismatch at yaw=" + yaw);
+                    assertEquals(corrected.moveVector().y > 0.0F, corrected.input().forward());
+                    assertEquals(corrected.moveVector().y < 0.0F, corrected.input().backward());
+                    assertEquals(corrected.moveVector().x > 0.0F, corrected.input().left());
+                    assertEquals(corrected.moveVector().x < 0.0F, corrected.input().right());
+                    assertTrue(corrected.input().jump());
+                    assertTrue(corrected.input().shift());
+                    assertTrue(corrected.input().sprint());
+                }
+            }
+        }
+    }
+
+    private static double[] worldDirection(Vec2 movement, float yaw) {
+        double radians = Math.toRadians(yaw);
+        double sine = Math.sin(radians);
+        double cosine = Math.cos(radians);
+        return new double[]{
+                movement.x * cosine - movement.y * sine,
+                movement.y * cosine + movement.x * sine
+        };
+    }
 }
