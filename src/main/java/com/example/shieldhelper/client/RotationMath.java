@@ -118,6 +118,9 @@ public final class RotationMath {
         }
 
         double[] desired = toWorld(moveVector.x, moveVector.y, visibleYaw);
+        // Vanilla stops an active sprint when corrected movement has no forward
+        // impulse, so keep sprint-forward correction within forward candidates.
+        boolean preserveSprintForwardImpulse = input.sprint() && moveVector.y > 1.0E-5F;
         double bestDot = -Double.MAX_VALUE;
         int bestStrafe = 0;
         int bestForward = 0;
@@ -125,6 +128,9 @@ public final class RotationMath {
         for (int strafe = -1; strafe <= 1; strafe++) {
             for (int forward = -1; forward <= 1; forward++) {
                 if (strafe == 0 && forward == 0) {
+                    continue;
+                }
+                if (preserveSprintForwardImpulse && forward <= 0) {
                     continue;
                 }
 

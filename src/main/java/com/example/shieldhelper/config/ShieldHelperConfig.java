@@ -3,6 +3,8 @@ package com.example.shieldhelper.config;
 import com.example.shieldhelper.ShieldHelperMod;
 import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
+import com.google.gson.JsonElement;
+import com.google.gson.JsonParser;
 import com.mojang.blaze3d.platform.InputConstants;
 import net.fabricmc.loader.api.FabricLoader;
 import org.lwjgl.glfw.GLFW;
@@ -41,7 +43,7 @@ public final class ShieldHelperConfig {
     public static final int MIN_PREDICTION_LEAD_CAP_TICKS = 1;
     public static final int MAX_PREDICTION_LEAD_CAP_TICKS = 6;
     public static final int DEFAULT_PREDICTION_LEAD_CAP_TICKS = 4;
-    private static final int CURRENT_CONFIG_VERSION = 30;
+    private static final int CURRENT_CONFIG_VERSION = 31;
     private static final int DEFAULT_FIRST_ATTACK_DELAY_MILLIS = 50;
     private static final int DEFAULT_STUN_WEB_DELAY_MILLIS = 100;
     private static final int DEFAULT_SECOND_WEB_DELAY_MILLIS = 0;
@@ -65,6 +67,7 @@ public final class ShieldHelperConfig {
     public String doubleStunWebMode = DOUBLE_WEB_OFF;
     // Serialized for compatibility with v26 configs and downgrades.
     public boolean doubleStunWeb = false;
+    public boolean postWebBlock = false;
     public boolean requireAttackCooldown = true;
     public int minimumAttackStrengthPercent = 90;
     public int attackCooldownTicks = 8;
@@ -111,7 +114,7 @@ public final class ShieldHelperConfig {
         ShieldHelperConfig loadedConfig = null;
         if (Files.exists(configPath)) {
             try (Reader reader = Files.newBufferedReader(configPath, StandardCharsets.UTF_8)) {
-                loadedConfig = GSON.fromJson(reader, ShieldHelperConfig.class);
+                loadedConfig = deserialize(reader);
             } catch (IOException | RuntimeException exception) {
                 ShieldHelperMod.LOGGER.warn("Failed to load Shield Helper config. Using defaults.", exception);
                 preserveBrokenConfig(configPath);
@@ -126,6 +129,18 @@ public final class ShieldHelperConfig {
         instance.migrate();
         instance.clamp();
         save();
+    }
+
+    static ShieldHelperConfig deserialize(Reader reader) {
+        JsonElement root = JsonParser.parseReader(reader);
+        ShieldHelperConfig loadedConfig = GSON.fromJson(root, ShieldHelperConfig.class);
+        if (loadedConfig != null && root != null && root.isJsonObject()
+                && !root.getAsJsonObject().has("configVersion")) {
+            // Gson runs the field initializer when the key is absent, which would
+            // otherwise label an unknown/legacy file as current and skip migration.
+            loadedConfig.configVersion = 0;
+        }
+        return loadedConfig;
     }
 
     public static void save() {
@@ -157,6 +172,7 @@ public final class ShieldHelperConfig {
         stunWeb = false;
         doubleStunWebMode = DOUBLE_WEB_OFF;
         doubleStunWeb = false;
+        postWebBlock = false;
         requireAttackCooldown = true;
         minimumAttackStrengthPercent = 90;
         attackCooldownTicks = 8;
@@ -206,6 +222,10 @@ public final class ShieldHelperConfig {
 
     public boolean isSmartDoubleWeb() {
         return DOUBLE_WEB_SMART.equals(doubleStunWebMode);
+    }
+
+    public boolean isPostWebBlockEnabled() {
+        return postWebBlock && stunWeb && isDoubleStunWebEnabled();
     }
 
     public void cyclePingCompensationMode() {
@@ -462,6 +482,12 @@ public final class ShieldHelperConfig {
             pingCompensationMode = PING_COMPENSATION_OFF;
         }
 
+        if (configVersion < 31) {
+            // Placing another block changes inventory and packet behavior, so existing
+            // users must explicitly opt in instead of receiving it after an upgrade.
+            postWebBlock = false;
+        }
+
         configVersion = CURRENT_CONFIG_VERSION;
     }
 
@@ -580,6 +606,9 @@ public final class ShieldHelperConfig {
             doubleStunWebMode = DOUBLE_WEB_OFF;
         }
         doubleStunWeb = isDoubleStunWebEnabled();
+        if (!doubleStunWeb) {
+            postWebBlock = false;
+        }
 
         if (!PING_COMPENSATION_OFF.equals(pingCompensationMode)
                 && !PING_COMPENSATION_AUTO.equals(pingCompensationMode)

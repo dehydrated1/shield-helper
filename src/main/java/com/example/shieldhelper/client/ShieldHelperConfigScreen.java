@@ -4,6 +4,7 @@ import com.example.shieldhelper.config.ShieldHelperConfig;
 import net.fabricmc.api.EnvType;
 import net.fabricmc.api.Environment;
 import net.minecraft.client.input.KeyEvent;
+import net.minecraft.client.input.MouseButtonEvent;
 import net.minecraft.client.gui.GuiGraphicsExtractor;
 import net.minecraft.client.gui.components.AbstractSliderButton;
 import net.minecraft.client.gui.components.Button;
@@ -11,6 +12,7 @@ import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.client.gui.screens.options.controls.ControlsScreen;
 import net.minecraft.network.chat.Component;
 
+import java.util.List;
 import java.util.Locale;
 import java.util.function.IntConsumer;
 import java.util.function.IntSupplier;
@@ -52,6 +54,7 @@ public final class ShieldHelperConfigScreen extends Screen {
     private Button stunningButton;
     private Button stunWebButton;
     private Button doubleStunWebButton;
+    private Button postWebBlockButton;
     private Button cooldownRequirementButton;
     private Button attackStrengthButton;
     private Button triggerCooldownButton;
@@ -72,6 +75,8 @@ public final class ShieldHelperConfigScreen extends Screen {
     }
 
     private void buildWidgets() {
+        clearFocus();
+        setDragging(false);
         clearWidgets();
         clearWidgetReferences();
 
@@ -117,6 +122,10 @@ public final class ShieldHelperConfigScreen extends Screen {
         addRenderableWidget(Button.builder(Component.translatable("shield-helper.config.reset"), button -> {
             config.reset();
             ShieldHelperConfig.save();
+            // The toggle key lives on the vanilla key mapping, not in this
+            // config, so resetting the stored code alone would leave the old
+            // binding active while the label and file both claim the default.
+            ShieldHelperRuntime.applyToggleKeyFromConfig(this.minecraft);
             buildWidgets();
         }).bounds(x + CONTROL_WIDTH / 2 + 2, bottomY, CONTROL_WIDTH / 2 - 2, CONTROL_HEIGHT).build());
     }
@@ -139,6 +148,7 @@ public final class ShieldHelperConfigScreen extends Screen {
         stunningButton = null;
         stunWebButton = null;
         doubleStunWebButton = null;
+        postWebBlockButton = null;
         cooldownRequirementButton = null;
         attackStrengthButton = null;
         triggerCooldownButton = null;
@@ -166,7 +176,7 @@ public final class ShieldHelperConfigScreen extends Screen {
             ShieldHelperConfig.save();
             buildWidgets();
         }).bounds(x, y + CONTROL_SPACING * offset, CONTROL_WIDTH, CONTROL_HEIGHT).build());
-        stunningButton.active = !config.superBlatantMode;
+        stunningButton.active = stunningButtonActive(config.superBlatantMode);
         offset++;
 
         if (config.stunning) {
@@ -246,7 +256,6 @@ public final class ShieldHelperConfigScreen extends Screen {
 
         toggleKeyButton = addRenderableWidget(Button.builder(toggleKeyText(), button -> {
             if (this.minecraft != null) {
-                ShieldHelperConfig.save();
                 this.minecraft.setScreen(new ControlsScreen(this, this.minecraft.options));
             }
         }).bounds(x, y + CONTROL_SPACING * offset, CONTROL_WIDTH, CONTROL_HEIGHT).build());
@@ -328,10 +337,20 @@ public final class ShieldHelperConfigScreen extends Screen {
             setDelayRangeActive(secondWebDelaySliders, config.isDoubleStunWebEnabled());
             offset++;
 
+            int splitGap = 4;
+            int splitWidth = (CONTROL_WIDTH - splitGap) / 2;
+            int rowY = y + CONTROL_SPACING * offset;
             WebReserveSliderButton webReserveSlider = addRenderableWidget(
-                    new WebReserveSliderButton(x, y + CONTROL_SPACING * offset, CONTROL_WIDTH)
+                    new WebReserveSliderButton(x, rowY, splitWidth)
             );
             webReserveSlider.active = config.isSmartDoubleWeb();
+
+            postWebBlockButton = addRenderableWidget(Button.builder(postWebBlockText(), button -> {
+                config.postWebBlock = !config.postWebBlock;
+                ShieldHelperConfig.save();
+                updateButtonLabels();
+            }).bounds(x + splitWidth + splitGap, rowY, splitWidth, CONTROL_HEIGHT).build());
+            postWebBlockButton.active = config.isDoubleStunWebEnabled();
             offset++;
         }
 
@@ -464,12 +483,16 @@ public final class ShieldHelperConfigScreen extends Screen {
         }
         if (stunningButton != null) {
             stunningButton.setMessage(stunningText());
+            stunningButton.active = stunningButtonActive(config.superBlatantMode);
         }
         if (stunWebButton != null) {
             stunWebButton.setMessage(stunWebText());
         }
         if (doubleStunWebButton != null) {
             doubleStunWebButton.setMessage(doubleStunWebText());
+        }
+        if (postWebBlockButton != null) {
+            postWebBlockButton.setMessage(postWebBlockText());
         }
         if (cooldownRequirementButton != null) {
             cooldownRequirementButton.setMessage(cooldownRequirementText());
@@ -496,6 +519,10 @@ public final class ShieldHelperConfigScreen extends Screen {
 
     private Component generalPageText() {
         return pageText(PAGE_GENERAL, "shield-helper.config.page.general");
+    }
+
+    static boolean stunningButtonActive(boolean superBlatantMode) {
+        return !superBlatantMode;
     }
 
     private Component controlsPageText() {
@@ -588,6 +615,13 @@ public final class ShieldHelperConfigScreen extends Screen {
         );
     }
 
+    private Component postWebBlockText() {
+        return Component.translatable(
+                "shield-helper.config.post_web_block",
+                stateText(config.postWebBlock)
+        );
+    }
+
     private Component cooldownRequirementText() {
         return Component.translatable("shield-helper.config.require_cooldown", stateText(config.requireAttackCooldown));
     }
@@ -648,10 +682,35 @@ public final class ShieldHelperConfigScreen extends Screen {
 
     @Override
     public void onClose() {
-        ShieldHelperConfig.save();
         if (this.minecraft != null) {
             this.minecraft.setScreen(parent);
         }
+    }
+
+    @Override
+    public void removed() {
+        // Minecraft invokes removed() for every replacement path and shutdown;
+        // slider edits therefore persist once here without writes during drag.
+        ShieldHelperConfig.save();
+        super.removed();
+    }
+
+    @Override
+    public boolean mouseClicked(MouseButtonEvent event, boolean doubleClick) {
+        boolean handled = super.mouseClicked(event, doubleClick);
+        clearDetachedFocus();
+        return handled;
+    }
+
+    private void clearDetachedFocus() {
+        if (detachedFocus(children(), getFocused())) {
+            clearFocus();
+            setDragging(false);
+        }
+    }
+
+    static boolean detachedFocus(List<?> children, Object focused) {
+        return focused != null && !children.contains(focused);
     }
 
     @Override

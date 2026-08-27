@@ -3,11 +3,47 @@ package com.example.shieldhelper.config;
 import com.mojang.blaze3d.platform.InputConstants;
 import org.junit.jupiter.api.Test;
 
+import java.io.StringReader;
+
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 final class ShieldHelperConfigTest {
+    @Test
+    void missingSerializedVersionRunsTheMigrationLadder() {
+        ShieldHelperConfig config = ShieldHelperConfig.deserialize(new StringReader("""
+                {
+                  "stunning": true,
+                  "stunWeb": true,
+                  "doubleStunWeb": true,
+                  "swapDelayMillis": 25
+                }
+                """));
+
+        assertEquals(0, config.configVersion);
+        config.migrate();
+
+        assertEquals(31, config.configVersion);
+        assertFalse(config.stunWeb);
+        assertFalse(config.doubleStunWeb);
+        assertEquals(25, config.swapMinDelayMillis);
+        assertEquals(25, config.swapMaxDelayMillis);
+    }
+
+    @Test
+    void explicitSerializedVersionIsPreservedBeforeMigration() {
+        ShieldHelperConfig config = ShieldHelperConfig.deserialize(new StringReader("""
+                {"configVersion": 30, "postWebBlock": true}
+                """));
+
+        assertEquals(30, config.configVersion);
+        config.migrate();
+
+        assertEquals(31, config.configVersion);
+        assertFalse(config.postWebBlock);
+    }
+
     @Test
     void disableDistanceAdjustsByTenthsAndClamps() {
         ShieldHelperConfig config = new ShieldHelperConfig();
@@ -203,6 +239,37 @@ final class ShieldHelperConfigTest {
     }
 
     @Test
+    void postWebBlockIsOptInAndDependsOnDoubleWeb() {
+        ShieldHelperConfig config = new ShieldHelperConfig();
+
+        assertFalse(config.postWebBlock);
+        assertFalse(config.isPostWebBlockEnabled());
+
+        config.stunning = true;
+        config.stunWeb = true;
+        config.doubleStunWebMode = ShieldHelperConfig.DOUBLE_WEB_SMART;
+        config.postWebBlock = true;
+        config.clamp();
+
+        assertTrue(config.postWebBlock);
+        assertTrue(config.isPostWebBlockEnabled());
+
+        config.doubleStunWebMode = ShieldHelperConfig.DOUBLE_WEB_ALWAYS;
+        config.clamp();
+        assertTrue(config.isPostWebBlockEnabled());
+
+        config.doubleStunWebMode = ShieldHelperConfig.DOUBLE_WEB_OFF;
+        config.clamp();
+
+        assertFalse(config.postWebBlock);
+        assertFalse(config.isPostWebBlockEnabled());
+
+        config.postWebBlock = true;
+        config.reset();
+        assertFalse(config.postWebBlock);
+    }
+
+    @Test
     void versionTwentySixMigratesEnabledDoubleWebToSmart() {
         ShieldHelperConfig config = new ShieldHelperConfig();
         config.configVersion = 26;
@@ -212,7 +279,7 @@ final class ShieldHelperConfigTest {
 
         config.migrate();
 
-        assertEquals(30, config.configVersion);
+        assertEquals(31, config.configVersion);
         assertEquals(ShieldHelperConfig.DOUBLE_WEB_SMART, config.doubleStunWebMode);
         assertTrue(config.doubleStunWeb);
         assertEquals(175, config.secondWebMinDelayMillis);
@@ -246,12 +313,14 @@ final class ShieldHelperConfigTest {
         config.stunning = true;
         config.stunWeb = true;
         config.doubleStunWebMode = "invalid";
+        config.postWebBlock = true;
         config.minimumWebReserve = 17;
 
         config.clamp();
 
         assertEquals(ShieldHelperConfig.DOUBLE_WEB_OFF, config.doubleStunWebMode);
         assertFalse(config.doubleStunWeb);
+        assertFalse(config.postWebBlock);
         assertEquals(ShieldHelperConfig.MAXIMUM_WEB_RESERVE, config.minimumWebReserve);
 
         config.minimumWebReserve = -1;
@@ -327,7 +396,7 @@ final class ShieldHelperConfigTest {
 
         config.migrate();
 
-        assertEquals(30, config.configVersion);
+        assertEquals(31, config.configVersion);
         assertEquals(ShieldHelperConfig.PING_COMPENSATION_OFF, config.pingCompensationMode);
         assertEquals(ShieldHelperConfig.DEFAULT_MANUAL_PING_MILLIS, config.manualPingMillis);
         assertEquals(ShieldHelperConfig.DEFAULT_PREDICTION_LEAD_CAP_TICKS, config.predictionLeadCapTicks);
@@ -347,7 +416,7 @@ final class ShieldHelperConfigTest {
 
         config.migrate();
 
-        assertEquals(30, config.configVersion);
+        assertEquals(31, config.configVersion);
         assertEquals(15, config.swapMinDelayMillis);
         assertEquals(15, config.swapMaxDelayMillis);
         assertEquals(65, config.firstAttackMinDelayMillis);
@@ -376,7 +445,7 @@ final class ShieldHelperConfigTest {
 
             config.migrate();
 
-            assertEquals(30, config.configVersion);
+            assertEquals(31, config.configVersion);
             assertEquals(ShieldHelperConfig.PING_COMPENSATION_OFF, config.pingCompensationMode);
             assertEquals(400, config.manualPingMillis);
             assertEquals(6, config.predictionLeadCapTicks);
@@ -391,8 +460,39 @@ final class ShieldHelperConfigTest {
 
         config.migrate();
 
-        assertEquals(30, config.configVersion);
+        assertEquals(31, config.configVersion);
         assertEquals(ShieldHelperConfig.PING_COMPENSATION_MANUAL, config.pingCompensationMode);
+    }
+
+    @Test
+    void versionThirtyMigrationDisablesPostWebBlockUntilExplicitlyEnabled() {
+        ShieldHelperConfig config = new ShieldHelperConfig();
+        config.configVersion = 30;
+        config.stunning = true;
+        config.stunWeb = true;
+        config.doubleStunWebMode = ShieldHelperConfig.DOUBLE_WEB_SMART;
+        config.postWebBlock = true;
+
+        config.migrate();
+
+        assertEquals(31, config.configVersion);
+        assertFalse(config.postWebBlock);
+    }
+
+    @Test
+    void currentVersionPreservesAnExplicitPostWebBlockChoice() {
+        ShieldHelperConfig config = new ShieldHelperConfig();
+        config.configVersion = 31;
+        config.stunning = true;
+        config.stunWeb = true;
+        config.doubleStunWebMode = ShieldHelperConfig.DOUBLE_WEB_ALWAYS;
+        config.postWebBlock = true;
+
+        config.migrate();
+
+        assertEquals(31, config.configVersion);
+        assertTrue(config.postWebBlock);
+        assertTrue(config.isPostWebBlockEnabled());
     }
 
     @Test

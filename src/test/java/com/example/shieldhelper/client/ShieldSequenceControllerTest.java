@@ -2,10 +2,15 @@ package com.example.shieldhelper.client;
 
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
+import net.minecraft.world.InteractionHand;
+import net.minecraft.world.item.component.BlocksAttacks;
 import net.minecraft.world.phys.BlockHitResult;
 import net.minecraft.world.phys.AABB;
+import net.minecraft.world.phys.Vec2;
 import net.minecraft.world.phys.Vec3;
 import org.junit.jupiter.api.Test;
+
+import java.util.Optional;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -20,6 +25,73 @@ final class ShieldSequenceControllerTest {
         assertEquals(now, ShieldSequenceController.deadline(now, 0));
         assertEquals(now, ShieldSequenceController.deadline(now, -50));
         assertEquals(now + 50_000_000L, ShieldSequenceController.deadline(now, 50));
+    }
+
+    @Test
+    void shieldDisableFacingUsesTheTargetsHorizontalHeadYaw() {
+        Vec3 target = new Vec3(0.0D, 64.0D, 0.0D);
+
+        assertEquals(0.0D, ShieldSequenceController.horizontalShieldAttackAngle(
+                new Vec3(0.0D, 70.0D, 2.0D), target, 0.0F
+        ), 1.0E-6D);
+        assertEquals(Math.PI / 2.0D, ShieldSequenceController.horizontalShieldAttackAngle(
+                new Vec3(2.0D, 60.0D, 0.0D), target, 0.0F
+        ), 1.0E-6D, "vertical separation must not change vanilla's shield angle");
+        assertEquals(Math.PI, ShieldSequenceController.horizontalShieldAttackAngle(
+                new Vec3(0.0D, 64.0D, -2.0D), target, 0.0F
+        ), 1.0E-6D);
+
+        assertEquals(0.0D, ShieldSequenceController.horizontalShieldAttackAngle(
+                new Vec3(-2.0D, 64.0D, 0.0D), target, 90.0F
+        ), 1.0E-6D, "yaw 90 faces negative X");
+        assertEquals(Math.PI, ShieldSequenceController.horizontalShieldAttackAngle(
+                new Vec3(2.0D, 64.0D, 0.0D), target, 90.0F
+        ), 1.0E-6D);
+
+        double angle89 = Math.toRadians(89.0D);
+        double angle91 = Math.toRadians(91.0D);
+        assertEquals(angle89, ShieldSequenceController.horizontalShieldAttackAngle(
+                new Vec3(Math.sin(angle89) * 2.0D, 64.0D, Math.cos(angle89) * 2.0D),
+                target,
+                0.0F
+        ), 1.0E-6D);
+        assertEquals(angle91, ShieldSequenceController.horizontalShieldAttackAngle(
+                new Vec3(Math.sin(angle91) * 2.0D, 64.0D, Math.cos(angle91) * 2.0D),
+                target,
+                0.0F
+        ), 1.0E-6D);
+
+        BlocksAttacks.DamageReduction vanillaBoundary =
+                new BlocksAttacks.DamageReduction(90.0F, Optional.empty(), 0.0F, 1.0F);
+        assertEquals(1.0F, vanillaBoundary.resolve(null, 1.0F, Math.PI / 2.0D));
+        assertEquals(0.0F, vanillaBoundary.resolve(null, 1.0F, angle91));
+    }
+
+    @Test
+    void shieldFacingAndDisableDurationFailClosedOnInvalidInputs() {
+        Vec3 position = new Vec3(0.0D, 64.0D, 0.0D);
+        assertTrue(Double.isNaN(ShieldSequenceController.horizontalShieldAttackAngle(
+                null, position, 0.0F
+        )));
+        assertTrue(Double.isNaN(ShieldSequenceController.horizontalShieldAttackAngle(
+                position, position, 0.0F
+        )));
+        assertTrue(Double.isNaN(ShieldSequenceController.horizontalShieldAttackAngle(
+                new Vec3(Double.NaN, 64.0D, 1.0D), position, 0.0F
+        )));
+        assertTrue(Double.isNaN(ShieldSequenceController.horizontalShieldAttackAngle(
+                new Vec3(0.0D, 64.0D, 1.0D), position, Float.POSITIVE_INFINITY
+        )));
+
+        assertTrue(ShieldSequenceController.producesShieldDisableCooldown(5.0F, 1.0F));
+        assertTrue(ShieldSequenceController.producesShieldDisableCooldown(0.025F, 1.0F));
+        assertFalse(ShieldSequenceController.producesShieldDisableCooldown(0.024F, 1.0F));
+        assertFalse(ShieldSequenceController.producesShieldDisableCooldown(0.0F, 1.0F));
+        assertFalse(ShieldSequenceController.producesShieldDisableCooldown(5.0F, 0.0F));
+        assertFalse(ShieldSequenceController.producesShieldDisableCooldown(Float.NaN, 1.0F));
+        assertFalse(ShieldSequenceController.producesShieldDisableCooldown(
+                Float.POSITIVE_INFINITY, 1.0F
+        ));
     }
 
     @Test
@@ -59,11 +131,14 @@ final class ShieldSequenceControllerTest {
     }
 
     @Test
-    void usedReplanSurvivesAnotherCellCrossingWhileStillValid() {
-        assertTrue(ShieldSequenceController.keepsCurrentWebPlan(true, true, true));
-        assertTrue(ShieldSequenceController.keepsCurrentWebPlan(false, false, true));
-        assertFalse(ShieldSequenceController.keepsCurrentWebPlan(true, false, true));
-        assertFalse(ShieldSequenceController.keepsCurrentWebPlan(true, true, false));
+    void onlyAnArmedCompatibleWebPlanIsFrozenAgainstMovementRefreshes() {
+        assertTrue(ShieldSequenceController.keepsArmedWebPlan(true, true, true));
+        assertFalse(ShieldSequenceController.keepsArmedWebPlan(false, true, true),
+                "an unarmed regular plan must reconsider same-cell velocity changes");
+        assertFalse(ShieldSequenceController.keepsArmedWebPlan(true, false, true),
+                "invalid geometry must refresh even after earlier replacements");
+        assertFalse(ShieldSequenceController.keepsArmedWebPlan(true, true, false),
+                "a stale published ray must be refreshed before the click");
     }
 
     @Test
@@ -80,6 +155,22 @@ final class ShieldSequenceControllerTest {
         assertFalse(ShieldSequenceController.usesImmediateFirstAttack(false, false));
         assertFalse(ShieldSequenceController.shouldSendImmediateFirstSwing(true));
         assertTrue(ShieldSequenceController.shouldSendImmediateFirstSwing(false));
+    }
+
+    @Test
+    void everyReadyFirstAttackStartsAtThePrePhysicsBoundary() {
+        assertTrue(ShieldSequenceController.shouldRunFirstAttackBeforePhysics(
+                ShieldSequenceController.State.WAITING_TO_ATTACK,
+                false
+        ));
+        assertFalse(ShieldSequenceController.shouldRunFirstAttackBeforePhysics(
+                ShieldSequenceController.State.WAITING_TO_ATTACK,
+                true
+        ));
+        assertFalse(ShieldSequenceController.shouldRunFirstAttackBeforePhysics(
+                ShieldSequenceController.State.WAITING_TO_SWAP,
+                false
+        ));
     }
 
     @Test
@@ -202,8 +293,123 @@ final class ShieldSequenceControllerTest {
         assertTrue(ShieldSequenceController.preservesSilentRotationAtTickEnd(
                 ShieldSequenceController.State.WAITING_FOR_WEB_INPUT
         ));
+        assertTrue(ShieldSequenceController.preservesSilentRotationAtTickEnd(
+                ShieldSequenceController.State.WAITING_FOR_POST_WEB_BLOCK_INPUT
+        ));
         assertFalse(ShieldSequenceController.preservesSilentRotationAtTickEnd(
                 ShieldSequenceController.State.WAITING_TO_RESTORE
+        ));
+        assertTrue(ShieldSequenceController.isPlacementInputState(
+                ShieldSequenceController.State.WAITING_FOR_POST_WEB_BLOCK_INPUT
+        ));
+        assertFalse(ShieldSequenceController.isPlacementInputState(
+                ShieldSequenceController.State.WAITING_TO_BEGIN_POST_WEB_BLOCK_AFTER_MOVEMENT
+        ));
+        assertFalse(ShieldSequenceController.isPlacementInputState(
+                ShieldSequenceController.State.WAITING_TO_RESTORE
+        ));
+    }
+
+    @Test
+    void postWebBlockSilentAimSynchronizesAgainstTheHiddenPlannedRotation() {
+        RotationMath.Rotation planned = new RotationMath.Rotation(73.0F, -24.0F);
+
+        assertTrue(ShieldSequenceController.placementRotationSynchronized(
+                true, true,
+                -120.0F, 60.0F,
+                73.0F, -24.0F,
+                planned, 0.75D
+        ), "the visible camera must be irrelevant while silent aim owns the barrier look");
+        assertFalse(ShieldSequenceController.placementRotationSynchronized(
+                true, false,
+                73.0F, -24.0F,
+                73.0F, -24.0F,
+                planned, 0.75D
+        ), "a silent placement must not run without its rotation owner");
+        assertFalse(ShieldSequenceController.placementRotationSynchronized(
+                true, true,
+                73.0F, -24.0F,
+                74.0F, -24.0F,
+                planned, 0.75D
+        ));
+        assertFalse(ShieldSequenceController.placementRotationSynchronized(
+                true, true,
+                73.0F, -24.0F,
+                73.0F, -23.0F,
+                planned, 0.75D
+        ));
+        assertTrue(ShieldSequenceController.placementRotationSynchronized(
+                false, false,
+                73.0F, -24.0F,
+                -120.0F, 60.0F,
+                planned, 0.75D
+        ), "regular aim must continue using the visible camera rotation");
+    }
+
+    @Test
+    void placementAimPredictsTheNextPublishedEyeDuringSteadyStrafe() {
+        Vec3 currentEye = new Vec3(1.0D, 65.62D, 2.0D);
+        Vec3 previousPublishedEye = new Vec3(0.7D, 65.62D, 2.0D);
+        Vec3 lastPublishedEye = new Vec3(1.0D, 65.62D, 2.0D);
+
+        Vec3 predicted = ShieldSequenceController.predictedPostMovementEye(
+                currentEye,
+                previousPublishedEye,
+                lastPublishedEye,
+                new Vec3(0.3D, 0.0D, 0.0D)
+        );
+
+        assertEquals(1.3D, predicted.x, 1.0E-6D);
+        assertEquals(65.62D, predicted.y, 1.0E-6D);
+        assertEquals(2.0D, predicted.z, 1.0E-6D);
+    }
+
+    @Test
+    void airbornePlacementAimUsesCurrentVerticalVelocityInsteadOfOldDisplacement() {
+        Vec3 predicted = ShieldSequenceController.predictedPostMovementEye(
+                new Vec3(1.0D, 66.04D, 2.0D),
+                new Vec3(1.0D, 65.62D, 2.0D),
+                new Vec3(1.0D, 66.04D, 2.0D),
+                new Vec3(0.0D, 0.3332D, 0.0D)
+        );
+
+        assertEquals(66.3732D, predicted.y, 1.0E-6D);
+    }
+
+    @Test
+    void freshOppositeStrafePredictsTheReversalInsteadOfRepeatingOldMovement() {
+        Vec3 predictedMovement = ShieldSequenceController.predictedHorizontalMovement(
+                new Vec3(0.12D, 0.0D, 0.0D),
+                new Vec2(-1.0F, 0.0F),
+                0.0F,
+                0.10D
+        );
+
+        assertEquals(0.022D, predictedMovement.x, 1.0E-6D);
+        assertEquals(0.0D, predictedMovement.z, 1.0E-6D);
+    }
+
+    @Test
+    void publishedPlacementRayRejectsPreStrafeEyeRotation() {
+        Vec3 oldEye = new Vec3(0.0D, 65.62D, 0.0D);
+        Vec3 publishedEye = new Vec3(0.0D, 65.62D, 0.35D);
+        Vec3 hitLocation = new Vec3(3.0D, 64.5D, 0.0D);
+        RotationMath.Rotation stale = RotationMath.toTarget(oldEye, hitLocation);
+        RotationMath.Rotation corrected = RotationMath.toTarget(publishedEye, hitLocation);
+
+        assertFalse(ShieldSequenceController.publishedPlacementRaySynchronized(
+                publishedEye,
+                hitLocation,
+                stale.yaw(),
+                stale.pitch(),
+                0.75D
+        ));
+        assertTrue(ShieldSequenceController.publishedPlacementRaySynchronized(
+                publishedEye,
+                hitLocation,
+                corrected.yaw(),
+                corrected.pitch(),
+                0.75D
         ));
     }
 
@@ -213,19 +419,53 @@ final class ShieldSequenceControllerTest {
     }
 
     @Test
-    void armedSuperWebPlanIsNotInvalidatedOnItsActionTick() {
-        assertTrue(ShieldSequenceController.keepsArmedSuperWebPlan(true, true, true));
-        assertFalse(ShieldSequenceController.keepsArmedSuperWebPlan(false, true, true));
-        assertFalse(ShieldSequenceController.keepsArmedSuperWebPlan(true, false, true));
-        assertFalse(ShieldSequenceController.keepsArmedSuperWebPlan(true, true, false));
+    void armedWebPlanIsNotInvalidatedOnItsActionTick() {
+        assertTrue(ShieldSequenceController.keepsArmedWebPlan(true, true, true));
+        assertFalse(ShieldSequenceController.keepsArmedWebPlan(false, true, true));
+        assertFalse(ShieldSequenceController.keepsArmedWebPlan(true, false, true));
+        assertFalse(ShieldSequenceController.keepsArmedWebPlan(true, true, false));
     }
 
     @Test
-    void abortDoesNotRestoreAcrossAnUnclearedAttackOrUse() {
+    void unsafeLiveAbortDefersRestoreInsteadOfDroppingIt() {
         assertTrue(ShieldSequenceController.canRestoreImmediatelyOnAbort(false, false, false));
         assertFalse(ShieldSequenceController.canRestoreImmediatelyOnAbort(true, false, false));
         assertFalse(ShieldSequenceController.canRestoreImmediatelyOnAbort(false, true, false));
         assertFalse(ShieldSequenceController.canRestoreImmediatelyOnAbort(false, false, true));
+
+        boolean restoreRequired = ShieldSequenceController.shouldRestoreAfterAbort(
+                true, true, true, true
+        );
+        assertTrue(restoreRequired);
+        assertTrue(ShieldSequenceController.shouldDeferRestoreAfterAbort(
+                restoreRequired,
+                ShieldSequenceController.canRestoreImmediatelyOnAbort(false, false, true)
+        ), "a post-movement abort must retain its slot restore for a safe head boundary");
+        assertTrue(ShieldSequenceController.shouldDeferRestoreAfterAbort(
+                restoreRequired,
+                ShieldSequenceController.canRestoreImmediatelyOnAbort(true, false, false)
+        ), "an attack-owned movement must complete before restoring");
+        assertFalse(ShieldSequenceController.shouldDeferRestoreAfterAbort(
+                restoreRequired,
+                ShieldSequenceController.canRestoreImmediatelyOnAbort(false, false, false)
+        ));
+    }
+
+    @Test
+    void detachedOrInvalidWorldContextNeverRetainsAnAbortRestore() {
+        assertFalse(ShieldSequenceController.shouldRestoreAfterAbort(
+                true, true, false, true
+        ), "a detached controller cannot restore after disconnect or level replacement");
+        assertFalse(ShieldSequenceController.shouldRestoreAfterAbort(
+                true, false, true, true
+        ));
+        assertFalse(ShieldSequenceController.shouldRestoreAfterAbort(
+                false, true, true, true
+        ));
+        assertFalse(ShieldSequenceController.shouldRestoreAfterAbort(
+                true, true, true, false
+        ));
+        assertFalse(ShieldSequenceController.shouldDeferRestoreAfterAbort(false, false));
     }
 
     @Test
@@ -234,6 +474,84 @@ final class ShieldSequenceControllerTest {
         assertFalse(ShieldSequenceController.shouldScheduleSecondWeb(false, 1, true));
         assertFalse(ShieldSequenceController.shouldScheduleSecondWeb(true, 2, true));
         assertFalse(ShieldSequenceController.shouldScheduleSecondWeb(true, 1, false));
+    }
+
+    @Test
+    void postWebBlockRequiresAnEnabledDoubleWebAndASuccessfulAnchor() {
+        BlockPos anchor = new BlockPos(2, 64, 3);
+
+        assertTrue(ShieldSequenceController.shouldSchedulePostWebBlock(
+                true, true, anchor, true
+        ));
+        assertFalse(ShieldSequenceController.shouldSchedulePostWebBlock(
+                false, true, anchor, true
+        ));
+        assertFalse(ShieldSequenceController.shouldSchedulePostWebBlock(
+                true, false, anchor, true
+        ));
+        assertFalse(ShieldSequenceController.shouldSchedulePostWebBlock(
+                true, true, null, true
+        ));
+        assertFalse(ShieldSequenceController.shouldSchedulePostWebBlock(
+                true, true, anchor, false
+        ));
+    }
+
+    @Test
+    void failedSecondWebKeepsTheFirstSuccessfulBarrierAnchor() {
+        BlockPos first = new BlockPos(2, 64, 3);
+        BlockPos second = new BlockPos(3, 64, 3);
+        WebPlacementPlanner.Plan secondPlan = new WebPlacementPlanner.Plan(
+                second,
+                new BlockHitResult(
+                        Vec3.atCenterOf(second.below()),
+                        Direction.UP,
+                        second.below(),
+                        false
+                ),
+                new RotationMath.Rotation(10.0F, 20.0F)
+        );
+
+        assertEquals(first, ShieldSequenceController.updatedSuccessfulWebPos(
+                first, secondPlan, false, true, true
+        ));
+        assertEquals(first, ShieldSequenceController.updatedSuccessfulWebPos(
+                first, secondPlan, true, false, true
+        ));
+        assertEquals(first, ShieldSequenceController.updatedSuccessfulWebPos(
+                first, secondPlan, true, true, false
+        ));
+        assertEquals(second, ShieldSequenceController.updatedSuccessfulWebPos(
+                first, secondPlan, true, true, true
+        ));
+    }
+
+    @Test
+    void placementPacketAttributionRequiresThePlannedMainHandFace() {
+        BlockPos support = new BlockPos(2, 63, 3);
+        BlockHitResult plannedHit = new BlockHitResult(
+                new Vec3(2.5D, 64.0D, 3.5D),
+                Direction.UP,
+                support,
+                false
+        );
+        WebPlacementPlanner.Plan plan = new WebPlacementPlanner.Plan(
+                support.above(),
+                plannedHit,
+                new RotationMath.Rotation(10.0F, 20.0F)
+        );
+
+        assertTrue(ShieldSequenceController.matchesActivePlacementPacket(
+                InteractionHand.MAIN_HAND, plannedHit, plan
+        ));
+        assertFalse(ShieldSequenceController.matchesActivePlacementPacket(
+                InteractionHand.OFF_HAND, plannedHit, plan
+        ));
+        assertFalse(ShieldSequenceController.matchesActivePlacementPacket(
+                InteractionHand.MAIN_HAND,
+                new BlockHitResult(plannedHit.getLocation(), Direction.NORTH, support, false),
+                plan
+        ));
     }
 
     @Test
@@ -324,6 +642,96 @@ final class ShieldSequenceControllerTest {
         ));
         assertFalse(ShieldSequenceController.rotationIntersectsTarget(
                 eye, target, new RotationMath.Rotation(0.0F, 0.0F), 1.0D
+        ));
+    }
+
+    @Test
+    void entityHitIsAllowedWhenTheBlockRayMisses() {
+        Vec3 eye = new Vec3(0.0D, 1.0D, 0.0D);
+        Vec3 entityHit = new Vec3(0.0D, 1.0D, 2.0D);
+        BlockHitResult blockMiss = BlockHitResult.miss(
+                new Vec3(0.0D, 1.0D, 3.0D),
+                Direction.SOUTH,
+                new BlockPos(0, 1, 3)
+        );
+
+        assertTrue(ShieldSequenceController.entityHitPrecedesBlockHit(
+                eye, entityHit, blockMiss
+        ));
+    }
+
+    @Test
+    void entityHitMustBeStrictlyCloserThanTheBlockHit() {
+        Vec3 eye = new Vec3(0.0D, 1.0D, 0.0D);
+        Vec3 entityHit = new Vec3(0.0D, 1.0D, 2.0D);
+
+        assertTrue(ShieldSequenceController.entityHitPrecedesBlockHit(
+                eye,
+                entityHit,
+                new BlockHitResult(
+                        new Vec3(0.0D, 1.0D, 3.0D),
+                        Direction.NORTH,
+                        new BlockPos(0, 1, 3),
+                        false
+                )
+        ));
+        assertFalse(ShieldSequenceController.entityHitPrecedesBlockHit(
+                eye,
+                entityHit,
+                new BlockHitResult(
+                        new Vec3(0.0D, 1.0D, 1.0D),
+                        Direction.NORTH,
+                        new BlockPos(0, 1, 1),
+                        false
+                )
+        ));
+        assertFalse(ShieldSequenceController.entityHitPrecedesBlockHit(
+                eye,
+                entityHit,
+                new BlockHitResult(
+                        entityHit,
+                        Direction.NORTH,
+                        new BlockPos(0, 1, 2),
+                        false
+                )
+        ));
+    }
+
+    @Test
+    void invalidEntityAndBlockHitInputsFailClosed() {
+        Vec3 eye = new Vec3(0.0D, 1.0D, 0.0D);
+        Vec3 entityHit = new Vec3(0.0D, 1.0D, 2.0D);
+        BlockHitResult blockHit = new BlockHitResult(
+                new Vec3(0.0D, 1.0D, 3.0D),
+                Direction.NORTH,
+                new BlockPos(0, 1, 3),
+                false
+        );
+
+        assertFalse(ShieldSequenceController.entityHitPrecedesBlockHit(
+                null, entityHit, blockHit
+        ));
+        assertFalse(ShieldSequenceController.entityHitPrecedesBlockHit(
+                eye, null, blockHit
+        ));
+        assertFalse(ShieldSequenceController.entityHitPrecedesBlockHit(
+                eye, entityHit, null
+        ));
+        assertFalse(ShieldSequenceController.entityHitPrecedesBlockHit(
+                new Vec3(Double.NaN, 1.0D, 0.0D), entityHit, blockHit
+        ));
+        assertFalse(ShieldSequenceController.entityHitPrecedesBlockHit(
+                eye, new Vec3(0.0D, Double.POSITIVE_INFINITY, 2.0D), blockHit
+        ));
+        assertFalse(ShieldSequenceController.entityHitPrecedesBlockHit(
+                eye,
+                entityHit,
+                new BlockHitResult(
+                        new Vec3(0.0D, 1.0D, Double.NEGATIVE_INFINITY),
+                        Direction.NORTH,
+                        new BlockPos(0, 1, 3),
+                        false
+                )
         ));
     }
 
@@ -493,6 +901,9 @@ final class ShieldSequenceControllerTest {
         ));
         assertTrue(ShieldSequenceController.shouldInvalidateForUnexpectedMovement(
                 false, true, ShieldSequenceController.State.WAITING_FOR_WEB_INPUT
+        ));
+        assertTrue(ShieldSequenceController.shouldInvalidateForUnexpectedMovement(
+                false, true, ShieldSequenceController.State.WAITING_FOR_POST_WEB_BLOCK_INPUT
         ));
         assertFalse(ShieldSequenceController.shouldInvalidateForUnexpectedMovement(
                 true, true, ShieldSequenceController.State.WAITING_FOR_WEB_INPUT

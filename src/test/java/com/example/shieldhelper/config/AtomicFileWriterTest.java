@@ -40,4 +40,19 @@ final class AtomicFileWriterTest {
         assertTrue(Files.exists(broken));
         assertEquals("{not valid json", Files.readString(broken, StandardCharsets.UTF_8));
     }
+
+    @Test
+    void preservesEveryMalformedConfigurationInsteadOfOverwritingTheFirst() throws Exception {
+        Path target = this.tempDirectory.resolve("shield-helper.json");
+        Files.writeString(target, "{first broken", StandardCharsets.UTF_8);
+        Path first = AtomicFileWriter.preserveBroken(target);
+
+        Files.writeString(target, "{second broken", StandardCharsets.UTF_8);
+        Path second = AtomicFileWriter.preserveBroken(target);
+
+        assertEquals("shield-helper.json.broken", first.getFileName().toString());
+        assertEquals("shield-helper.json.broken.1", second.getFileName().toString());
+        assertEquals("{first broken", Files.readString(first, StandardCharsets.UTF_8));
+        assertEquals("{second broken", Files.readString(second, StandardCharsets.UTF_8));
+    }
 }

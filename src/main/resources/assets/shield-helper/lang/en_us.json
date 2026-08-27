@@ -25,6 +25,7 @@
   "shield-helper.config.double_stun_web_mode.off": "Off",
   "shield-helper.config.double_stun_web_mode.smart": "Smart",
   "shield-helper.config.double_stun_web_mode.always": "Always",
+  "shield-helper.config.post_web_block": "Block After: %s",
   "shield-helper.config.blatant_mode": "Blatant / Silent Aim: %s",
   "shield-helper.config.super_blatant_mode": "Super Blatant / Max Speed: %s",
 

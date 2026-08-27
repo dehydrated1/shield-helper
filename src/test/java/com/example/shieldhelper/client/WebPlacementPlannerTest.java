@@ -1,8 +1,16 @@
 package com.example.shieldhelper.client;
 
+import net.minecraft.SharedConstants;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
+import net.minecraft.server.Bootstrap;
+import net.minecraft.world.level.ClipContext;
+import net.minecraft.world.level.EmptyBlockGetter;
+import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.Vec3;
+import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 
 import java.util.List;
@@ -12,6 +20,12 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 final class WebPlacementPlannerTest {
+    @BeforeAll
+    static void bootstrapMinecraftRegistries() {
+        SharedConstants.tryDetectVersion();
+        Bootstrap.bootStrap();
+    }
+
     @Test
     void disabledLatencyKeepsTheLegacyValidationHorizon() {
         assertEquals(4, WebPlacementPlanner.validationHorizonTicks(-1));
@@ -48,7 +62,7 @@ final class WebPlacementPlannerTest {
     }
 
     @Test
-    void predictsShortGroundedMotionWithHorizontalDrag() {
+    void predictsShortGroundedLocomotionWithoutPassiveDrag() {
         List<Vec3> trajectory = WebPlacementPlanner.predictShortHorizon(
                 new Vec3(0.0D, 64.0D, 0.0D),
                 new Vec3(0.6D, 0.0D, 0.0D),
@@ -58,7 +72,7 @@ final class WebPlacementPlannerTest {
 
         assertEquals(3, trajectory.size());
         assertEquals(0.6D, trajectory.get(1).x, 1.0E-6D);
-        assertEquals(1.146D, trajectory.get(2).x, 1.0E-6D);
+        assertEquals(1.2D, trajectory.get(2).x, 1.0E-6D);
         assertEquals(64.0D, trajectory.get(2).y, 1.0E-6D);
     }
 
@@ -123,6 +137,84 @@ final class WebPlacementPlannerTest {
     }
 
     @Test
+    void captureValidationRejectsAWebIntersectedOnlyBeforeArrival() {
+        Vec3 origin = new Vec3(0.5D, 64.0D, 0.5D);
+        AABB targetBox = new AABB(0.2D, 64.0D, 0.2D, 0.8D, 65.8D, 0.8D);
+        List<Vec3> trajectory = List.of(
+                origin,
+                new Vec3(1.5D, 64.0D, 0.5D),
+                new Vec3(2.5D, 64.0D, 0.5D)
+        );
+
+        assertTrue(WebPlacementPlanner.assessCapture(
+                new BlockPos(0, 64, 0), targetBox, origin, trajectory, 0, 2
+        ).captures());
+        assertFalse(WebPlacementPlanner.assessCapture(
+                new BlockPos(0, 64, 0), targetBox, origin, trajectory, 2, 2
+        ).captures());
+    }
+
+    @Test
+    void directionalLineCannotSubstituteForThreeDimensionalCapture() {
+        Vec3 playerFeet = new Vec3(0.5D, 64.0D, 0.5D);
+        Vec3 targetFeet = new Vec3(3.5D, 64.0D, 0.5D);
+        BlockPos lateralWeb = new BlockPos(2, 64, 1);
+        AABB targetBox = new AABB(3.2D, 64.0D, 0.2D, 3.8D, 65.8D, 0.8D);
+
+        assertTrue(WebPlacementPlanner.isBetween(playerFeet, targetFeet, lateralWeb));
+        assertFalse(WebPlacementPlanner.assessCapture(
+                lateralWeb,
+                targetBox,
+                targetFeet,
+                List.of(targetFeet),
+                0,
+                0
+        ).captures());
+
+        AABB airborneBox = targetBox.move(0.0D, 2.0D, -0.5D);
+        assertFalse(WebPlacementPlanner.assessCapture(
+                new BlockPos(3, 64, 0),
+                airborneBox,
+                targetFeet.add(0.0D, 2.0D, -0.5D),
+                List.of(targetFeet.add(0.0D, 2.0D, -0.5D)),
+                0,
+                0
+        ).captures());
+    }
+
+    @Test
+    void boundaryTouchIsNotTreatedAsCapture() {
+        Vec3 origin = new Vec3(1.3D, 64.0D, 0.5D);
+        AABB targetBox = new AABB(1.0D, 64.0D, 0.2D, 1.6D, 65.8D, 0.8D);
+
+        assertFalse(WebPlacementPlanner.assessCapture(
+                new BlockPos(0, 64, 0), targetBox, origin, List.of(origin), 0, 0
+        ).captures());
+    }
+
+    @Test
+    void persistentLeadCaptureBeatsTrailingEdgeDespiteRotationCost() {
+        Vec3 origin = new Vec3(0.8D, 64.0D, 0.5D);
+        AABB targetBox = new AABB(0.5D, 64.0D, 0.2D, 1.1D, 65.8D, 0.8D);
+        List<Vec3> trajectory = List.of(
+                origin,
+                new Vec3(1.1D, 64.0D, 0.5D),
+                new Vec3(1.4D, 64.0D, 0.5D)
+        );
+        WebPlacementPlanner.CaptureAssessment trailing = WebPlacementPlanner.assessCapture(
+                new BlockPos(0, 64, 0), targetBox, origin, trajectory, 0, 2
+        );
+        WebPlacementPlanner.CaptureAssessment lead = WebPlacementPlanner.assessCapture(
+                new BlockPos(1, 64, 0), targetBox, origin, trajectory, 0, 2
+        );
+
+        assertTrue(trailing.captures());
+        assertTrue(lead.captures());
+        assertTrue(WebPlacementPlanner.candidateScore(lead, 2, 31.0D)
+                < WebPlacementPlanner.candidateScore(trailing, 1, 1.0D));
+    }
+
+    @Test
     void estimatesRotationTicksFromBothYawAndPitchCaps() {
         assertEquals(1, WebPlacementPlanner.estimateRotationTicks(
                 0.0F, 0.0F, new RotationMath.Rotation(29.0F, 19.0F)
@@ -154,5 +246,81 @@ final class WebPlacementPlannerTest {
                 List.of(new Vec3(3.0D, 3.5D, 4.5D)),
                 WebPlacementPlanner.faceHitLocations(clickedPos, Direction.EAST, false)
         );
+    }
+
+    @Test
+    void placementRayUsesVanillaOutlineSoCobwebCanBeASecondWebSupport() {
+        BlockPos pos = BlockPos.ZERO;
+        BlockState cobweb = Blocks.COBWEB.defaultBlockState();
+
+        assertTrue(cobweb.getCollisionShape(EmptyBlockGetter.INSTANCE, pos).isEmpty());
+        assertFalse(cobweb.getShape(EmptyBlockGetter.INSTANCE, pos).isEmpty());
+        assertEquals(ClipContext.Block.OUTLINE, WebPlacementPlanner.placementClipMode());
+        assertTrue(WebPlacementPlanner.isSafePlacementSupport(cobweb, false));
+    }
+
+    @Test
+    void generatedPlacementRejectsSupportsThatCanConsumeTheClick() {
+        assertTrue(WebPlacementPlanner.isSafePlacementSupport(
+                Blocks.STONE.defaultBlockState(), false
+        ));
+        assertFalse(WebPlacementPlanner.isSafePlacementSupport(
+                Blocks.CHEST.defaultBlockState(), false
+        ), "block-entity supports are not deterministic placement clicks");
+        assertFalse(WebPlacementPlanner.isSafePlacementSupport(
+                Blocks.CRAFTING_TABLE.defaultBlockState(), true
+        ), "menu providers run before the held block item");
+        assertFalse(WebPlacementPlanner.isSafePlacementSupport(
+                Blocks.OAK_DOOR.defaultBlockState(), false
+        ));
+        assertFalse(WebPlacementPlanner.isSafePlacementSupport(
+                Blocks.OAK_TRAPDOOR.defaultBlockState(), false
+        ));
+        assertFalse(WebPlacementPlanner.isSafePlacementSupport(
+                Blocks.NOTE_BLOCK.defaultBlockState(), false
+        ));
+        assertFalse(WebPlacementPlanner.isSafePlacementSupport(
+                Blocks.BELL.defaultBlockState(), false
+        ));
+        assertFalse(WebPlacementPlanner.isSafePlacementSupport(
+                Blocks.FLOWER_POT.defaultBlockState(), false
+        ));
+        assertFalse(WebPlacementPlanner.isSafePlacementSupport(null, false));
+    }
+
+    @Test
+    void unacknowledgedPredictionMakesAReplaceableDestinationUnsafe() {
+        BlockState air = Blocks.AIR.defaultBlockState();
+
+        assertTrue(WebPlacementPlanner.isUsableWebDestination(air, false));
+        assertFalse(WebPlacementPlanner.isUsableWebDestination(air, true));
+        assertFalse(WebPlacementPlanner.isUsableWebDestination(
+                Blocks.COBWEB.defaultBlockState(), false
+        ));
+        assertFalse(WebPlacementPlanner.isUsableWebDestination(
+                Blocks.STONE.defaultBlockState(), false
+        ));
+        assertFalse(WebPlacementPlanner.isUsableWebDestination(null, false));
+    }
+
+    @Test
+    void playerOccupiedCandidateCellIsRejectedBeforeSelfWebbing() {
+        Vec3 playerFeet = new Vec3(0.5D, 64.0D, 0.5D);
+        BlockPos occupiedCell = new BlockPos(0, 64, 0);
+        AABB playerBox = new AABB(0.2D, 64.0D, 0.2D, 0.8D, 65.8D, 0.8D);
+
+        assertTrue(WebPlacementPlanner.isBetween(
+                playerFeet,
+                new Vec3(2.5D, 64.0D, 0.5D),
+                occupiedCell
+        ), "the line scorer alone admits the player's current cell");
+        assertFalse(WebPlacementPlanner.placementCellAvoidsPlayer(
+                occupiedCell, playerBox
+        ));
+        assertTrue(WebPlacementPlanner.placementCellAvoidsPlayer(
+                occupiedCell.east(), playerBox
+        ), "touching only the cell boundary is not an overlap");
+        assertFalse(WebPlacementPlanner.placementCellAvoidsPlayer(null, playerBox));
+        assertFalse(WebPlacementPlanner.placementCellAvoidsPlayer(occupiedCell, null));
     }
 }

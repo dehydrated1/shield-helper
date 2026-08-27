@@ -21,7 +21,8 @@ public abstract class LocalPlayerSilentRotationMixin {
         LocalPlayer player = (LocalPlayer) (Object) this;
         ShieldSequenceController.prepareFastStunMovement(player);
         VanillaWebInteraction.prepareMovement(player);
-        if (SilentRotation.active() && !SilentRotation.appliedTo(player)) {
+        if (!player.isPassenger()
+                && SilentRotation.active() && !SilentRotation.appliedTo(player)) {
             this.shieldhelper$movementSnapshot = SilentRotation.apply(player);
         }
     }

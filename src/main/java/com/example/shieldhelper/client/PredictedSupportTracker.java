@@ -180,6 +180,15 @@ final class PredictedSupportTracker {
         return positions;
     }
 
+    static void reset() {
+        connection = null;
+        level = null;
+        predictionHandler = null;
+        overflowThroughSequence = -1;
+        pendingPlacements.clear();
+        predictionSequencesAwaitingPacket.clear();
+    }
+
     static boolean samePredictionContext(Object storedConnection,
                                          Object storedLevel,
                                          Object storedHandler,

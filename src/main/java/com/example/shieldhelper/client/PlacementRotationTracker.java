@@ -3,6 +3,7 @@ package com.example.shieldhelper.client;
 import net.minecraft.client.player.LocalPlayer;
 import net.minecraft.network.protocol.game.ServerboundMovePlayerPacket;
 
+import java.util.LinkedHashSet;
 import java.util.NavigableSet;
 import java.util.TreeSet;
 
@@ -11,16 +12,24 @@ import java.util.TreeSet;
  * most recent accepted block-place packet. The client cannot immediately know
  * whether Grim queued or rejected an outbound placement, so both the old and
  * newly attempted baselines remain possible.
+ * <p>
+ * History is a bounded sliding window rather than an unbounded set. A baseline
+ * older than {@link #MAX_POSSIBLE_PLACEMENT_BASELINES} placements could only
+ * still be Grim's retained value if every placement since had been rejected,
+ * which does not occur in practice. Evicting the eldest keeps the window from
+ * filling, so placement can never be permanently disabled by history growth.
  */
 final class PlacementRotationTracker {
-    private static final int MAX_POSSIBLE_PLACEMENT_BASELINES = 4_096;
+    private static final int MAX_POSSIBLE_PLACEMENT_BASELINES = 64;
     private static Object connection;
     private static float lastYaw;
     private static float lastPitch;
     private static double latestYawStep = Double.NaN;
     private static boolean rotatedSincePlacement;
-    private static boolean placementHistoryOverflowed;
+    /** Value-ordered view used for the nearest-baseline queries. */
     private static final NavigableSet<Double> possiblePlacementYawSteps = new TreeSet<>();
+    /** Insertion-ordered view used to evict the eldest baseline. */
+    private static final LinkedHashSet<Double> placementYawStepHistory = new LinkedHashSet<>();
 
     private PlacementRotationTracker() {
     }
@@ -67,18 +76,39 @@ final class PlacementRotationTracker {
             // immediate place check rejects it, the old baseline and rotated
             // state survive. Retaining both possibilities prevents either branch
             // from permitting a later equal-delta helper placement.
-            double candidate = Math.abs(latestYawStep);
-            if (!possiblePlacementYawSteps.contains(candidate)
-                    && possiblePlacementYawSteps.size()
-                    >= MAX_POSSIBLE_PLACEMENT_BASELINES) {
-                // Never evict one possible Grim baseline and then accidentally
-                // repeat it. Once ambiguity grows beyond the bounded history,
-                // retain only Grim's unconditional <=2-degree safe path.
-                placementHistoryOverflowed = true;
-                possiblePlacementYawSteps.clear();
-            } else if (!placementHistoryOverflowed) {
-                possiblePlacementYawSteps.add(candidate);
-            }
+            recordBaseline(
+                    placementYawStepHistory,
+                    possiblePlacementYawSteps,
+                    Math.abs(latestYawStep),
+                    MAX_POSSIBLE_PLACEMENT_BASELINES
+            );
+        }
+        // This placement is now the newest baseline Grim can hold. A further
+        // placement only introduces another possibility once the player has
+        // rotated again, so stop attributing this same delta to every later one.
+        rotatedSincePlacement = false;
+    }
+
+    /**
+     * Records {@code candidate} as a possible Grim baseline, evicting the eldest
+     * entry once the window is full. Re-recording a value already present
+     * refreshes its recency instead of consuming another slot.
+     */
+    static void recordBaseline(LinkedHashSet<Double> history,
+                               NavigableSet<Double> values,
+                               double candidate,
+                               int maximumBaselines) {
+        if (history == null || values == null || !Double.isFinite(candidate)
+                || maximumBaselines <= 0) {
+            return;
+        }
+        history.remove(candidate);
+        history.add(candidate);
+        values.add(candidate);
+        while (history.size() > maximumBaselines) {
+            Double eldest = history.iterator().next();
+            history.remove(eldest);
+            values.remove(eldest);
         }
     }
 
@@ -86,9 +116,6 @@ final class PlacementRotationTracker {
                                           double mouseStep) {
         if (player == null || player.connection == null || connection != player.connection) {
             return true;
-        }
-        if (placementHistoryOverflowed) {
-            return isUnconditionallySafeYawStep(candidateYawStep);
         }
         return isSafeAgainstPossibleBaselines(
                 possiblePlacementYawSteps,
@@ -135,9 +162,14 @@ final class PlacementRotationTracker {
         return !passenger;
     }
 
-    static boolean isUnconditionallySafeYawStep(double candidateYawStep) {
-        return Double.isFinite(candidateYawStep)
-                && Math.abs(candidateYawStep) <= 2.0D;
+    static void reset() {
+        connection = null;
+        lastYaw = 0.0F;
+        lastPitch = 0.0F;
+        latestYawStep = Double.NaN;
+        rotatedSincePlacement = false;
+        possiblePlacementYawSteps.clear();
+        placementYawStepHistory.clear();
     }
 
     private static void resetForConnection(Object currentConnection,
@@ -150,7 +182,7 @@ final class PlacementRotationTracker {
         lastPitch = initialPitch;
         latestYawStep = Double.NaN;
         rotatedSincePlacement = false;
-        placementHistoryOverflowed = false;
         possiblePlacementYawSteps.clear();
+        placementYawStepHistory.clear();
     }
 }

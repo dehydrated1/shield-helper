@@ -3,6 +3,7 @@ package com.example.shieldhelper.client;
 import com.example.shieldhelper.mixin.LocalPlayerSilentRotationMixin;
 import com.example.shieldhelper.mixin.LocalPlayerVanillaWebInteractionMixin;
 import com.example.shieldhelper.mixin.MinecraftUseItemMixin;
+import com.example.shieldhelper.mixin.MultiPlayerGameModeSilentRotationMixin;
 import org.junit.jupiter.api.DynamicTest;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestFactory;
@@ -34,7 +35,7 @@ final class ShieldSequenceTimelineTest {
 
     @Test
     void matrixCoversEveryRequestedNonSuperCombination() {
-        assertEquals(192, scenarios().size());
+        assertEquals(384, scenarios().size());
     }
 
     @TestFactory
@@ -101,6 +102,22 @@ final class ShieldSequenceTimelineTest {
                 "",
                 At.Shift.NONE
         );
+        assertInjection(
+                MultiPlayerGameModeSilentRotationMixin.class,
+                "shieldhelper$useItemOnHead",
+                "useItemOn",
+                "HEAD",
+                "",
+                At.Shift.NONE
+        );
+        assertInjection(
+                MultiPlayerGameModeSilentRotationMixin.class,
+                "shieldhelper$useItemOnTail",
+                "useItemOn",
+                "RETURN",
+                "",
+                At.Shift.NONE
+        );
     }
 
     @Test
@@ -123,17 +140,20 @@ final class ShieldSequenceTimelineTest {
                 for (boolean stunning : new boolean[]{false, true}) {
                     for (boolean stunWeb : new boolean[]{false, true}) {
                         for (DoubleWeb doubleWeb : DoubleWeb.values()) {
-                            for (Delay delay : Delay.values()) {
-                                for (boolean moving : new boolean[]{false, true}) {
-                                    scenarios.add(new Scenario(
-                                            mode,
-                                            releasingUse,
-                                            stunning,
-                                            stunWeb,
-                                            doubleWeb,
-                                            delay,
-                                            moving
-                                    ));
+                            for (boolean postWebBlock : new boolean[]{false, true}) {
+                                for (Delay delay : Delay.values()) {
+                                    for (boolean moving : new boolean[]{false, true}) {
+                                        scenarios.add(new Scenario(
+                                                mode,
+                                                releasingUse,
+                                                stunning,
+                                                stunWeb,
+                                                doubleWeb,
+                                                postWebBlock,
+                                                delay,
+                                                moving
+                                        ));
+                                    }
                                 }
                             }
                         }
@@ -155,10 +175,15 @@ final class ShieldSequenceTimelineTest {
                 count(events, Action.RELEASE_USE, Stage.NONE), scenario.name());
         if (scenario.releasingUse()) {
             Event release = only(events, Action.RELEASE_USE, Stage.NONE);
+            Event releaseCleared = only(events, Action.RELEASE_CLEARED, Stage.NONE);
             assertEquals(Phase.TICK_HEAD, release.phase(), scenario.name());
             Event firstLaterAction = only(events, Action.HELD_ITEM_CHANGE, Stage.AXE);
-            assertTrue(firstLaterAction.tick() > release.tick(),
+            assertEquals(Phase.CLIENT_TICK_END, releaseCleared.phase(), scenario.name());
+            assertBefore(release, releaseCleared, scenario.name());
+            assertBefore(releaseCleared, firstLaterAction,
                     scenario.name() + " must clear release with a full movement tick");
+        } else {
+            assertEquals(0, count(events, Action.RELEASE_CLEARED, Stage.NONE), scenario.name());
         }
 
         Event firstAttack = only(events, Action.INTERACT_ENTITY, Stage.FIRST);
@@ -183,14 +208,16 @@ final class ShieldSequenceTimelineTest {
         Event axeSelection = only(events, Action.HELD_ITEM_CHANGE, Stage.AXE);
         assertBefore(axeSelection, firstAttack, scenario.name());
         if (!inlineFirst) {
-            assertEquals(Phase.POST_PHYSICS, axeSelection.phase(), scenario.name());
+            assertEquals(Phase.TICK_HEAD, axeSelection.phase(), scenario.name());
         }
 
         if (scenario.mode() == Mode.REGULAR) {
             Event aimArmed = only(events, Action.ARM_AIM, Stage.FIRST);
             Event aimPublished = only(events, Action.PUBLISH_MOVEMENT, Stage.FIRST);
-            assertEquals(Phase.POST_PHYSICS, aimArmed.phase(), scenario.name());
+            assertEquals(Phase.TICK_HEAD, aimArmed.phase(), scenario.name());
             assertEquals(Phase.AFTER_MOVEMENT_PACKET, aimPublished.phase(), scenario.name());
+            assertEquals(aimArmed.tick(), aimPublished.tick(), scenario.name());
+            assertEquals(aimPublished.tick() + 1, firstAttack.tick(), scenario.name());
             assertBefore(aimArmed, aimPublished, scenario.name());
             assertBefore(aimPublished, firstAttack, scenario.name());
         } else {
@@ -223,7 +250,9 @@ final class ShieldSequenceTimelineTest {
         }
 
         int expectedWebUses = expectedWebUses(scenario);
-        assertEquals(expectedWebUses, count(events, Action.USE_ITEM_ON, null), scenario.name());
+        boolean expectedPostWebBlock = effectivePostWebBlock(scenario);
+        assertEquals(expectedWebUses + (expectedPostWebBlock ? 1 : 0),
+                count(events, Action.USE_ITEM_ON, null), scenario.name());
         assertEquals(expectedWebUses, countWebSwings(events), scenario.name());
         if (expectedWebUses > 0) {
             Event webSelection = only(events, Action.HELD_ITEM_CHANGE, Stage.WEB_1);
@@ -247,6 +276,44 @@ final class ShieldSequenceTimelineTest {
             }
         } else {
             assertEquals(0, count(events, Action.HELD_ITEM_CHANGE, Stage.WEB_1), scenario.name());
+        }
+
+        if (expectedPostWebBlock) {
+            Event finalWeb = only(
+                    events,
+                    Action.USE_ITEM_ON,
+                    expectedWebUses == 2 ? Stage.WEB_2 : Stage.WEB_1
+            );
+            Event barrierAim = only(events, Action.ARM_AIM, Stage.POST_WEB_BLOCK);
+            Event barrierSelection = only(
+                    events,
+                    Action.HELD_ITEM_CHANGE,
+                    Stage.POST_WEB_BLOCK
+            );
+            Event barrierPublished = only(
+                    events,
+                    Action.PUBLISH_MOVEMENT,
+                    Stage.POST_WEB_BLOCK
+            );
+            Event barrierUse = only(events, Action.USE_ITEM_ON, Stage.POST_WEB_BLOCK);
+            Event barrierSwing = only(events, Action.SWING, Stage.POST_WEB_BLOCK);
+            assertEquals(Phase.INPUT_POLL, barrierAim.phase(), scenario.name());
+            assertEquals(Phase.POST_PHYSICS, barrierSelection.phase(), scenario.name());
+            assertEquals(Phase.AFTER_MOVEMENT_PACKET, barrierPublished.phase(), scenario.name());
+            assertEquals(Phase.TICK_HEAD, barrierUse.phase(), scenario.name());
+            assertBefore(finalWeb, barrierAim, scenario.name());
+            assertBefore(barrierAim, barrierSelection, scenario.name());
+            assertBefore(barrierSelection, barrierPublished, scenario.name());
+            assertBefore(barrierPublished, barrierUse, scenario.name());
+            assertEquals(barrierPublished.tick() + 1, barrierUse.tick(), scenario.name());
+            assertPaired(barrierUse, barrierSwing, scenario.name());
+            assertTrue(barrierUse.tick() > finalWeb.tick(), scenario.name());
+        } else {
+            assertEquals(0, count(events, Action.USE_ITEM_ON, Stage.POST_WEB_BLOCK), scenario.name());
+            assertEquals(0,
+                    count(events, Action.HELD_ITEM_CHANGE, Stage.POST_WEB_BLOCK),
+                    scenario.name()
+            );
         }
 
         assertEquals(1, count(events, Action.RESTORE_STATE, Stage.NONE), scenario.name());
@@ -349,6 +416,11 @@ final class ShieldSequenceTimelineTest {
         return scenario.stunning() && scenario.stunWeb();
     }
 
+    private static boolean effectivePostWebBlock(Scenario scenario) {
+        return scenario.postWebBlock() && effectiveWeb(scenario)
+                && scenario.doubleWeb() != DoubleWeb.SINGLE;
+    }
+
     private static long count(List<Event> events, Action action, Stage stage) {
         return events.stream()
                 .filter(event -> event.action() == action && (stage == null || event.stage() == stage))
@@ -422,6 +494,7 @@ final class ShieldSequenceTimelineTest {
 
     private enum Action {
         RELEASE_USE,
+        RELEASE_CLEARED,
         HELD_ITEM_CHANGE,
         INTERACT_ENTITY,
         USE_ITEM_ON,
@@ -439,15 +512,17 @@ final class ShieldSequenceTimelineTest {
         STUN,
         WEB_1,
         WEB_2,
+        POST_WEB_BLOCK,
         RESTORE
     }
 
     private record Scenario(Mode mode, boolean releasingUse, boolean stunning,
-                            boolean stunWeb, DoubleWeb doubleWeb, Delay delay,
+                            boolean stunWeb, DoubleWeb doubleWeb, boolean postWebBlock, Delay delay,
                             boolean moving) {
         private String name() {
             return mode + " release=" + releasingUse + " stun=" + stunning
                     + " web=" + stunWeb + " double=" + doubleWeb
+                    + " blockAfter=" + postWebBlock
                     + " delay=" + delay + " moving=" + moving;
         }
     }
@@ -488,6 +563,7 @@ final class ShieldSequenceTimelineTest {
                 int swapTick;
                 if (scenario.releasingUse()) {
                     timeline.add(0, Phase.TICK_HEAD, Action.RELEASE_USE, Stage.NONE);
+                    timeline.add(0, Phase.CLIENT_TICK_END, Action.RELEASE_CLEARED, Stage.NONE);
                     swapTick = Math.max(
                             ShieldSequenceController.releaseSettleMovementTicks(),
                             delayTicks
@@ -495,7 +571,7 @@ final class ShieldSequenceTimelineTest {
                 } else {
                     swapTick = delayTicks;
                 }
-                timeline.add(swapTick, Phase.POST_PHYSICS, Action.HELD_ITEM_CHANGE, Stage.AXE);
+                timeline.add(swapTick, Phase.TICK_HEAD, Action.HELD_ITEM_CHANGE, Stage.AXE);
 
                 if (immediate) {
                     assertTrue(ShieldSequenceController.shouldRunImmediateFirstAttackBeforePhysics(
@@ -503,13 +579,13 @@ final class ShieldSequenceTimelineTest {
                             true,
                             false
                     ));
-                    firstAttackTick = swapTick + Math.max(1, delayTicks);
+                    firstAttackTick = swapTick + delayTicks;
                 } else {
                     int armTick = swapTick + delayTicks;
-                    timeline.add(armTick, Phase.POST_PHYSICS, Action.ARM_AIM, Stage.FIRST);
-                    timeline.add(armTick + 1, Phase.AFTER_MOVEMENT_PACKET,
+                    timeline.add(armTick, Phase.TICK_HEAD, Action.ARM_AIM, Stage.FIRST);
+                    timeline.add(armTick, Phase.AFTER_MOVEMENT_PACKET,
                             Action.PUBLISH_MOVEMENT, Stage.FIRST);
-                    firstAttackTick = armTick + 2;
+                    firstAttackTick = armTick + 1;
                 }
                 timeline.add(firstAttackTick, Phase.TICK_HEAD, Action.INTERACT_ENTITY, Stage.FIRST);
                 timeline.add(firstAttackTick, Phase.TICK_HEAD, Action.SWING, Stage.FIRST);
@@ -571,6 +647,22 @@ final class ShieldSequenceTimelineTest {
             } else {
                 // The action now runs at tick HEAD, so this tick's upcoming
                 // physics is the first of the controller's two settle movements.
+                restoreMovementTicks = Math.max(
+                        1,
+                        ShieldSequenceController.webRestoreMovementTicks(true) - 1
+                );
+            }
+
+            if (effectivePostWebBlock(scenario)) {
+                int barrierPreparationTick = finalWebTick + 1;
+                timeline.add(barrierPreparationTick, Phase.INPUT_POLL,
+                        Action.ARM_AIM, Stage.POST_WEB_BLOCK);
+                timeline.add(barrierPreparationTick, Phase.POST_PHYSICS,
+                        Action.HELD_ITEM_CHANGE, Stage.POST_WEB_BLOCK);
+                timeline.add(barrierPreparationTick, Phase.AFTER_MOVEMENT_PACKET,
+                        Action.PUBLISH_MOVEMENT, Stage.POST_WEB_BLOCK);
+                finalWebTick = barrierPreparationTick + 1;
+                timeline.webUse(finalWebTick, Stage.POST_WEB_BLOCK);
                 restoreMovementTicks = Math.max(
                         1,
                         ShieldSequenceController.webRestoreMovementTicks(true) - 1

@@ -99,7 +99,7 @@ final class RotationMathTest {
 
     @Test
     void correctsSilentMovementTowardOriginalWorldDirection() {
-        Input forward = new Input(true, false, false, false, false, false, true);
+        Input forward = new Input(true, false, false, false, false, false, false);
         RotationMath.CorrectedMovement corrected = RotationMath.correctMovement(
                 forward,
                 new Vec2(0.0F, 1.0F),
@@ -109,8 +109,42 @@ final class RotationMathTest {
 
         assertTrue(corrected.input().left());
         assertFalse(corrected.input().forward());
+        assertFalse(corrected.input().sprint());
         assertEquals(1.0F, corrected.moveVector().x, 0.0001F);
         assertEquals(0.0F, corrected.moveVector().y, 0.0001F);
+    }
+
+    @Test
+    void sprintingCorrectionKeepsAForwardImpulse() {
+        Input sprintingForward = new Input(true, false, false, false, false, false, true);
+
+        RotationMath.CorrectedMovement corrected = RotationMath.correctMovement(
+                sprintingForward,
+                new Vec2(0.0F, 1.0F),
+                0.0F,
+                90.0F
+        );
+
+        assertTrue(corrected.input().sprint());
+        assertTrue(corrected.input().forward());
+        assertTrue(corrected.input().left());
+        assertTrue(corrected.moveVector().y > 1.0E-5F);
+    }
+
+    @Test
+    void heldSprintDoesNotTurnBackwardMovementIntoForwardMovement() {
+        Input sprintHeldWhileMovingBackward = new Input(false, true, false, false, false, false, true);
+
+        RotationMath.CorrectedMovement corrected = RotationMath.correctMovement(
+                sprintHeldWhileMovingBackward,
+                new Vec2(0.0F, -1.0F),
+                0.0F,
+                0.0F
+        );
+
+        assertFalse(corrected.input().forward());
+        assertTrue(corrected.input().backward());
+        assertTrue(corrected.input().sprint());
     }
 
     @Test
@@ -137,7 +171,7 @@ final class RotationMathTest {
                         strafe < 0,
                         true,
                         true,
-                        true
+                        false
                 );
                 double[] desiredWorld = worldDirection(originalVector, 0.0F);
                 for (int yaw = 0; yaw < 360; yaw += 45) {
@@ -157,7 +191,7 @@ final class RotationMathTest {
                     assertEquals(corrected.moveVector().x < 0.0F, corrected.input().right());
                     assertTrue(corrected.input().jump());
                     assertTrue(corrected.input().shift());
-                    assertTrue(corrected.input().sprint());
+                    assertFalse(corrected.input().sprint());
                 }
             }
         }

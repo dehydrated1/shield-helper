@@ -31,7 +31,17 @@ public abstract class LocalPlayerVanillaWebInteractionMixin {
 
     @Inject(method = "tick", at = @At("HEAD"))
     private void shieldhelper$runPrePhysicsAttack(CallbackInfo ci) {
-        ShieldSequenceController.beforePlayerTick((LocalPlayer) (Object) this);
+        LocalPlayer player = (LocalPlayer) (Object) this;
+        if (player.connection == null || !player.connection.hasClientLoaded()) {
+            // LocalPlayer.tick returns immediately in this state, before every
+            // movement/progression hook below. Drop world-bound state here so a
+            // level handoff cannot leave manual use blocked indefinitely. The
+            // ordinary cancellation path deliberately cannot emit a restore
+            // packet while the connection is not ready.
+            ShieldHelperRuntime.cancelPendingSequences();
+            return;
+        }
+        ShieldSequenceController.beforePlayerTick(player);
     }
 
     @Inject(method = "tick", at = @At(value = "INVOKE",

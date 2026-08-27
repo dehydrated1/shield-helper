@@ -6,8 +6,27 @@ import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
 import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.level.ClipContext;
+import net.minecraft.world.level.block.BellBlock;
+import net.minecraft.world.level.block.Block;
+import net.minecraft.world.level.block.ButtonBlock;
+import net.minecraft.world.level.block.CakeBlock;
+import net.minecraft.world.level.block.CandleCakeBlock;
+import net.minecraft.world.level.block.ComposterBlock;
 import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.block.DoorBlock;
+import net.minecraft.world.level.block.DragonEggBlock;
+import net.minecraft.world.level.block.FenceBlock;
+import net.minecraft.world.level.block.FenceGateBlock;
+import net.minecraft.world.level.block.FlowerPotBlock;
+import net.minecraft.world.level.block.LeverBlock;
+import net.minecraft.world.level.block.LightBlock;
+import net.minecraft.world.level.block.NoteBlock;
+import net.minecraft.world.level.block.RedStoneWireBlock;
+import net.minecraft.world.level.block.RepeaterBlock;
+import net.minecraft.world.level.block.RespawnAnchorBlock;
+import net.minecraft.world.level.block.TrapDoorBlock;
 import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.BlockHitResult;
 import net.minecraft.world.phys.HitResult;
 import net.minecraft.world.phys.Vec3;
@@ -27,6 +46,9 @@ public final class WebPlacementPlanner {
     private static final double CAPTURE_SCORE_WEIGHT = 1_000.0D;
     private static final double ROTATION_TICK_SCORE_WEIGHT = 10.0D;
     private static final double ROTATION_DELTA_SCORE_WEIGHT = 0.01D;
+    private static final double CAPTURE_DELAY_SCORE_WEIGHT = 25.0D;
+    private static final int CAPTURE_SCORE_WINDOW_TICKS = 2;
+    private static final double CAPTURE_OVERLAP_EPSILON = 1.0E-7D;
     private static final double CELL_EDGE_EPSILON = 1.0E-5D;
     private static final int LANDING_PREDICTION_TICKS = 16;
     private static final int LANDING_GROUND_SEARCH_BLOCKS = 8;
@@ -104,21 +126,41 @@ public final class WebPlacementPlanner {
                                   boolean includeUpperCandidates,
                                   Predicate<Plan> candidateFilter,
                                   int latencyLeadTicks) {
+        return findBestPlacement(
+                player,
+                target,
+                aggressiveHitSampling,
+                excludedWebPos,
+                includeUpperCandidates,
+                candidateFilter,
+                latencyLeadTicks,
+                TargetMotionTracker.snapshot(target)
+        );
+    }
+
+    public Plan findBestPlacement(LocalPlayer player, LivingEntity target,
+                                  boolean aggressiveHitSampling, BlockPos excludedWebPos,
+                                  boolean includeUpperCandidates,
+                                  Predicate<Plan> candidateFilter,
+                                  int latencyLeadTicks,
+                                  TargetMotionTracker.Snapshot targetMotion) {
         if (player == null || target == null) {
             return null;
         }
         Predicate<Plan> effectiveFilter = candidateFilter == null ? plan -> true : candidateFilter;
         int leadTicks = Math.max(0, Math.min(MAXIMUM_LATENCY_LEAD_TICKS, latencyLeadTicks));
 
-        Vec3 targetFeet = feetPosition(target);
-        Vec3 targetVelocity = target.getDeltaMovement();
-        boolean grounded = target.onGround() && Math.abs(targetVelocity.y) < 0.05D;
+        TargetMotionTracker.Snapshot motion = usableMotion(target, targetMotion);
+        Vec3 targetFeet = motion.feetPosition();
+        Vec3 targetVelocity = motion.velocity();
+        boolean grounded = motion.grounded();
         List<Vec3> trajectory = predictShortHorizon(
                 targetFeet,
                 targetVelocity,
                 grounded,
-                SHORT_HORIZON_TICKS + leadTicks
+                SHORT_HORIZON_TICKS + leadTicks + CAPTURE_SCORE_WINDOW_TICKS
         );
+        AABB targetBoxAtOrigin = targetBoxAtOrigin(target, targetFeet);
         double targetWidth = targetWidth(target);
         int firstCandidateTick = Math.min(leadTicks, Math.max(0, trajectory.size() - 1));
         List<Vec3> candidateTrajectory = trajectory.subList(firstCandidateTick, trajectory.size());
@@ -137,7 +179,8 @@ public final class WebPlacementPlanner {
                     candidatePos,
                     aggressiveHitSampling,
                     effectiveFilter,
-                    leadTicks
+                    leadTicks,
+                    motion
             );
             if (plan == null) {
                 continue;
@@ -155,15 +198,27 @@ public final class WebPlacementPlanner {
                     aggressiveHitSampling,
                     leadTicks
             );
+            CaptureAssessment capture = assessCapture(
+                    candidatePos,
+                    targetBoxAtOrigin,
+                    targetFeet,
+                    trajectory,
+                    captureTick,
+                    Math.min(
+                            trajectory.size() - 1,
+                            captureTick + CAPTURE_SCORE_WINDOW_TICKS
+                    )
+            );
+            if (!capture.captures()) {
+                continue;
+            }
             double rotationDelta = RotationMath.deltaDegrees(
                     player.getYRot(),
                     player.getXRot(),
                     plan.rotation()
             );
             double score = candidateScore(
-                    candidatePos,
-                    trajectory.get(captureTick),
-                    targetWidth,
+                    capture,
                     scoringRotationTicks,
                     rotationDelta
             );
@@ -176,8 +231,8 @@ public final class WebPlacementPlanner {
             return bestPlan;
         }
 
-        BlockPos landingPos = predictLandingWebPos(target);
-        return landingPos != null
+        BlockPos landingPos = predictLandingWebPos(target, motion);
+        Plan landingPlan = landingPos != null
                 && !landingPos.equals(BlockPos.containing(targetFeet))
                 && !landingPos.equals(excludedWebPos)
                 ? findPlacement(
@@ -186,9 +241,17 @@ public final class WebPlacementPlanner {
                         landingPos,
                         aggressiveHitSampling,
                         effectiveFilter,
-                        leadTicks
+                        leadTicks,
+                        motion
                 )
                 : null;
+        return landingPlan != null && capturesTargetAtOrAfter(
+                target,
+                landingPlan.webPos(),
+                motion,
+                leadTicks,
+                LANDING_PREDICTION_TICKS
+        ) ? landingPlan : null;
     }
 
     public boolean isPlanValid(LocalPlayer player, LivingEntity target, Plan plan) {
@@ -197,10 +260,29 @@ public final class WebPlacementPlanner {
 
     public boolean isPlanValid(LocalPlayer player, LivingEntity target, Plan plan,
                                int latencyLeadTicks) {
+        return isPlanValid(
+                player,
+                target,
+                plan,
+                latencyLeadTicks,
+                TargetMotionTracker.snapshot(target)
+        );
+    }
+
+    public boolean isPlanValid(LocalPlayer player, LivingEntity target, Plan plan,
+                               int latencyLeadTicks,
+                               TargetMotionTracker.Snapshot targetMotion) {
+        TargetMotionTracker.Snapshot motion = usableMotion(target, targetMotion);
         return player != null && target != null && plan != null
-                && isWebBetween(player, target, plan.webPos(), latencyLeadTicks)
-                && isValidPlacementHit(player, plan.intendedHit(), plan.webPos())
-                && rayReachesPlannedFace(player, plan.intendedHit());
+                && isWebBetween(player, target, plan.webPos(), latencyLeadTicks, motion)
+                && capturesTargetAtOrAfter(
+                target,
+                plan.webPos(),
+                motion,
+                Math.max(0, latencyLeadTicks),
+                motion.grounded() ? SHORT_HORIZON_TICKS : LANDING_PREDICTION_TICKS
+        )
+                && isPlacementPlanValid(player, plan);
     }
 
     public BlockHitResult exactCameraHit(LocalPlayer player, LivingEntity target, Plan plan) {
@@ -209,8 +291,55 @@ public final class WebPlacementPlanner {
 
     public BlockHitResult exactCameraHit(LocalPlayer player, LivingEntity target, Plan plan,
                                          int latencyLeadTicks) {
-        if (!isPlanValid(player, target, plan, latencyLeadTicks)
-                || this.minecraft.level == null) {
+        return exactCameraHit(
+                player,
+                target,
+                plan,
+                latencyLeadTicks,
+                TargetMotionTracker.snapshot(target)
+        );
+    }
+
+    public BlockHitResult exactCameraHit(LocalPlayer player, LivingEntity target, Plan plan,
+                                         int latencyLeadTicks,
+                                         TargetMotionTracker.Snapshot targetMotion) {
+        if (!isPlanValid(player, target, plan, latencyLeadTicks, targetMotion)) {
+            return null;
+        }
+
+        return exactCameraPlacementHit(player, plan);
+    }
+
+    /**
+     * Finds vanilla placement geometry for one already-selected cell. Unlike the
+     * web planner, this does not require the cell to overlap the target's path.
+     */
+    Plan findPlacementAt(LocalPlayer player, BlockPos placementPos,
+                         boolean aggressiveHitSampling, Predicate<Plan> candidateFilter) {
+        if (player == null || placementPos == null) {
+            return null;
+        }
+        Predicate<Plan> effectiveFilter = candidateFilter == null ? plan -> true : candidateFilter;
+        BlockHitResult hitResult = findPlacementHit(
+                player,
+                placementPos,
+                aggressiveHitSampling,
+                effectiveFilter
+        );
+        RotationMath.Rotation rotation = hitResult == null
+                ? null
+                : RotationMath.toTarget(player.getEyePosition(), hitResult.getLocation());
+        return rotation == null ? null : new Plan(placementPos.immutable(), hitResult, rotation);
+    }
+
+    boolean isPlacementPlanValid(LocalPlayer player, Plan plan) {
+        return player != null && plan != null
+                && isValidPlacementHit(player, plan.intendedHit(), plan.webPos())
+                && rayReachesPlannedFace(player, plan.intendedHit());
+    }
+
+    BlockHitResult exactCameraPlacementHit(LocalPlayer player, Plan plan) {
+        if (!isPlacementPlanValid(player, plan) || this.minecraft.level == null) {
             return null;
         }
 
@@ -224,7 +353,7 @@ public final class WebPlacementPlanner {
         BlockHitResult actualHit = this.minecraft.level.clip(new ClipContext(
                 eyePosition,
                 end,
-                ClipContext.Block.COLLIDER,
+                placementClipMode(),
                 ClipContext.Fluid.NONE,
                 player
         ));
@@ -264,21 +393,18 @@ public final class WebPlacementPlanner {
     private Plan findPlacement(LocalPlayer player, LivingEntity target, BlockPos webPos,
                                boolean aggressiveHitSampling,
                                Predicate<Plan> candidateFilter,
-                               int latencyLeadTicks) {
-        if (webPos == null || !isWebBetween(player, target, webPos, latencyLeadTicks)) {
+                               int latencyLeadTicks,
+                               TargetMotionTracker.Snapshot targetMotion) {
+        if (webPos == null || !isWebBetween(
+                player,
+                target,
+                webPos,
+                latencyLeadTicks,
+                targetMotion
+        )) {
             return null;
         }
-
-        BlockHitResult hitResult = findPlacementHit(
-                player,
-                webPos,
-                aggressiveHitSampling,
-                candidateFilter
-        );
-        RotationMath.Rotation rotation = hitResult == null
-                ? null
-                : RotationMath.toTarget(player.getEyePosition(), hitResult.getLocation());
-        return rotation == null ? null : new Plan(webPos.immutable(), hitResult, rotation);
+        return findPlacementAt(player, webPos, aggressiveHitSampling, candidateFilter);
     }
 
     private BlockHitResult findPlacementHit(LocalPlayer player, BlockPos webPos,
@@ -302,7 +428,7 @@ public final class WebPlacementPlanner {
             }
 
             BlockState clickedState = this.minecraft.level.getBlockState(clickedPos);
-            if (clickedState.canBeReplaced() || clickedState.isAir()) {
+            if (!isSafePlacementSupport(clickedPos, clickedState)) {
                 continue;
             }
 
@@ -373,13 +499,15 @@ public final class WebPlacementPlanner {
         return List.copyOf(locations);
     }
 
-    private BlockPos predictLandingWebPos(LivingEntity target) {
+    private BlockPos predictLandingWebPos(LivingEntity target,
+                                          TargetMotionTracker.Snapshot targetMotion) {
         if (this.minecraft.level == null) {
             return null;
         }
 
-        Vec3 position = feetPosition(target);
-        Vec3 velocity = target.getDeltaMovement();
+        TargetMotionTracker.Snapshot motion = usableMotion(target, targetMotion);
+        Vec3 position = motion.feetPosition();
+        Vec3 velocity = motion.velocity();
         for (int tick = 1; tick <= LANDING_PREDICTION_TICKS; tick++) {
             position = position.add(velocity);
             if (velocity.y <= 0.0D) {
@@ -442,7 +570,10 @@ public final class WebPlacementPlanner {
         }
 
         BlockState placementState = this.minecraft.level.getBlockState(webPos);
-        return !placementState.is(Blocks.COBWEB) && placementState.canBeReplaced();
+        return isUsableWebDestination(
+                placementState,
+                PredictedSupportTracker.isUnacknowledgedSupport(player, webPos)
+        ) && placementCellAvoidsPlayer(webPos, player.getBoundingBox());
     }
 
     private boolean isValidPlacementHit(LocalPlayer player, BlockHitResult hitResult, BlockPos webPos) {
@@ -450,6 +581,14 @@ public final class WebPlacementPlanner {
                 || PredictedSupportTracker.isUnacknowledgedSupport(
                 player,
                 hitResult.getBlockPos()
+        )) {
+            return false;
+        }
+        BlockPos supportPos = hitResult.getBlockPos();
+        if (!isLoadedWorldPos(supportPos)
+                || !isSafePlacementSupport(
+                supportPos,
+                this.minecraft.level.getBlockState(supportPos)
         )) {
             return false;
         }
@@ -481,24 +620,33 @@ public final class WebPlacementPlanner {
     }
 
     private boolean isWebBetween(LocalPlayer player, LivingEntity target, BlockPos webPos,
-                                 int latencyLeadTicks) {
+                                 int latencyLeadTicks,
+                                 TargetMotionTracker.Snapshot targetMotion) {
         if (player == null || target == null) {
             return false;
         }
 
+        TargetMotionTracker.Snapshot motion = usableMotion(target, targetMotion);
         Vec3 playerFeet = feetPosition(player);
-        Vec3 targetFeet = feetPosition(target);
+        Vec3 targetFeet = motion.feetPosition();
         if (isBetween(playerFeet, targetFeet, webPos)) {
             return true;
         }
 
-        Vec3 velocity = target.getDeltaMovement();
-        boolean grounded = target.onGround() && Math.abs(velocity.y) < 0.05D;
+        int leadTicks = Math.max(
+                0,
+                Math.min(MAXIMUM_LATENCY_LEAD_TICKS, latencyLeadTicks)
+        );
         List<Vec3> trajectory = predictShortHorizon(
                 targetFeet,
-                velocity,
-                grounded,
-                validationHorizonTicks(latencyLeadTicks)
+                motion.velocity(),
+                motion.grounded(),
+                motion.grounded()
+                        ? validationHorizonTicks(leadTicks)
+                        : Math.max(
+                                validationHorizonTicks(leadTicks),
+                                leadTicks + LANDING_PREDICTION_TICKS
+                        )
         );
         for (int tick = 1; tick < trajectory.size(); tick++) {
             if (isBetween(playerFeet, trajectory.get(tick), webPos)) {
@@ -514,6 +662,97 @@ public final class WebPlacementPlanner {
                 Math.min(MAXIMUM_LATENCY_LEAD_TICKS, latencyLeadTicks)
         );
         return SHORT_HORIZON_TICKS + leadTicks;
+    }
+
+    private static boolean capturesTargetAtOrAfter(
+            LivingEntity target,
+            BlockPos webPos,
+            TargetMotionTracker.Snapshot targetMotion,
+            int arrivalLeadTicks,
+            int futureHorizonTicks
+    ) {
+        if (target == null || webPos == null) {
+            return false;
+        }
+        TargetMotionTracker.Snapshot motion = usableMotion(target, targetMotion);
+        int arrivalTick = Math.max(0, Math.min(MAXIMUM_LATENCY_LEAD_TICKS, arrivalLeadTicks));
+        int predictionTicks = arrivalTick + Math.max(0, futureHorizonTicks);
+        List<Vec3> trajectory = predictShortHorizon(
+                motion.feetPosition(),
+                motion.velocity(),
+                motion.grounded(),
+                predictionTicks
+        );
+        return assessCapture(
+                webPos,
+                targetBoxAtOrigin(target, motion.feetPosition()),
+                motion.feetPosition(),
+                trajectory,
+                arrivalTick,
+                trajectory.size() - 1
+        ).captures();
+    }
+
+    static CaptureAssessment assessCapture(BlockPos webPos, AABB targetBoxAtOrigin,
+                                            Vec3 trajectoryOrigin, List<Vec3> trajectory,
+                                            int firstTick, int lastTick) {
+        if (webPos == null || !isFinite(targetBoxAtOrigin) || !isFinite(trajectoryOrigin)
+                || trajectory == null || trajectory.isEmpty()) {
+            return CaptureAssessment.NONE;
+        }
+
+        int first = Math.max(0, firstTick);
+        int last = Math.min(trajectory.size() - 1, lastTick);
+        if (first > last) {
+            return CaptureAssessment.NONE;
+        }
+
+        AABB webBox = new AABB(webPos);
+        double quality = 0.0D;
+        int firstCapture = Integer.MAX_VALUE;
+        for (int tick = first; tick <= last; tick++) {
+            Vec3 predictedFeet = trajectory.get(tick);
+            if (!isFinite(predictedFeet)) {
+                continue;
+            }
+            AABB predictedBox = targetBoxAtOrigin.move(predictedFeet.subtract(trajectoryOrigin));
+            double strength = overlapStrength(webBox, predictedBox);
+            if (strength <= 0.0D) {
+                continue;
+            }
+            if (firstCapture == Integer.MAX_VALUE) {
+                firstCapture = tick;
+            }
+            double timingWeight = 1.0D / (1.0D + (tick - first) * 0.5D);
+            quality += strength * timingWeight;
+        }
+        return firstCapture == Integer.MAX_VALUE
+                ? CaptureAssessment.NONE
+                : new CaptureAssessment(true, quality, firstCapture - first);
+    }
+
+    private static double overlapStrength(AABB first, AABB second) {
+        double xOverlap = intervalOverlap(first.minX, first.maxX, second.minX, second.maxX);
+        double yOverlap = intervalOverlap(first.minY, first.maxY, second.minY, second.maxY);
+        double zOverlap = intervalOverlap(first.minZ, first.maxZ, second.minZ, second.maxZ);
+        if (xOverlap <= CAPTURE_OVERLAP_EPSILON
+                || yOverlap <= CAPTURE_OVERLAP_EPSILON
+                || zOverlap <= CAPTURE_OVERLAP_EPSILON) {
+            return 0.0D;
+        }
+
+        double targetWidth = Math.max(CAPTURE_OVERLAP_EPSILON, second.maxX - second.minX);
+        double targetDepth = Math.max(CAPTURE_OVERLAP_EPSILON, second.maxZ - second.minZ);
+        double verticalScale = Math.min(1.0D, yOverlap);
+        return Math.min(1.0D, xOverlap / targetWidth)
+                * Math.min(1.0D, zOverlap / targetDepth)
+                * verticalScale;
+    }
+
+    private static double intervalOverlap(double firstMinimum, double firstMaximum,
+                                          double secondMinimum, double secondMaximum) {
+        return Math.max(0.0D,
+                Math.min(firstMaximum, secondMaximum) - Math.max(firstMinimum, secondMinimum));
     }
 
     static List<Vec3> predictShortHorizon(Vec3 feetPosition, Vec3 initialVelocity,
@@ -535,9 +774,9 @@ public final class WebPlacementPlanner {
             trajectory.add(position);
 
             velocity = new Vec3(
-                    velocity.x * PREDICTION_HORIZONTAL_DRAG,
+                    grounded ? velocity.x : velocity.x * PREDICTION_HORIZONTAL_DRAG,
                     grounded ? 0.0D : (velocity.y - PREDICTION_GRAVITY) * PREDICTION_VERTICAL_DRAG,
-                    velocity.z * PREDICTION_HORIZONTAL_DRAG
+                    grounded ? velocity.z : velocity.z * PREDICTION_HORIZONTAL_DRAG
             );
         }
         return List.copyOf(trajectory);
@@ -627,6 +866,18 @@ public final class WebPlacementPlanner {
                 + Math.max(0.0D, rotationDelta) * ROTATION_DELTA_SCORE_WEIGHT;
     }
 
+    static double candidateScore(CaptureAssessment capture, int rotationTicks,
+                                 double rotationDelta) {
+        if (capture == null || !capture.captures() || !Double.isFinite(capture.quality())
+                || !Double.isFinite(rotationDelta)) {
+            return Double.POSITIVE_INFINITY;
+        }
+        return -capture.quality() * CAPTURE_SCORE_WEIGHT
+                + Math.max(0, capture.delayTicks()) * CAPTURE_DELAY_SCORE_WEIGHT
+                + Math.max(0, rotationTicks) * ROTATION_TICK_SCORE_WEIGHT
+                + Math.max(0.0D, rotationDelta) * ROTATION_DELTA_SCORE_WEIGHT;
+    }
+
     private static double captureDistanceSquared(BlockPos webPos, Vec3 feet, double targetWidth) {
         double halfWidth = Math.max(0.0D, targetWidth * 0.5D);
         double xGap = intervalGap(
@@ -668,6 +919,22 @@ public final class WebPlacementPlanner {
         );
     }
 
+    private static TargetMotionTracker.Snapshot usableMotion(
+            LivingEntity target,
+            TargetMotionTracker.Snapshot targetMotion
+    ) {
+        if (targetMotion != null && isFinite(targetMotion.feetPosition())
+                && isFinite(targetMotion.velocity())) {
+            return targetMotion;
+        }
+        return TargetMotionTracker.snapshot(target);
+    }
+
+    private static AABB targetBoxAtOrigin(LivingEntity target, Vec3 originFeet) {
+        Vec3 renderedFeet = feetPosition(target);
+        return target.getBoundingBox().move(originFeet.subtract(renderedFeet));
+    }
+
     private static boolean isFinite(Vec3 vector) {
         return vector != null
                 && Double.isFinite(vector.x)
@@ -694,11 +961,80 @@ public final class WebPlacementPlanner {
         BlockHitResult actualHit = this.minecraft.level.clip(new ClipContext(
                 eyePosition,
                 end,
-                ClipContext.Block.COLLIDER,
+                placementClipMode(),
                 ClipContext.Fluid.NONE,
                 player
         ));
         return matchesPlannedFace(actualHit, plannedHit);
+    }
+
+    static ClipContext.Block placementClipMode() {
+        // Minecraft's crosshair block pick uses OUTLINE. In particular, cobweb
+        // has an outline but no collider and must remain targetable as Web 2's
+        // acknowledged support.
+        return ClipContext.Block.OUTLINE;
+    }
+
+    static boolean isSafePlacementSupport(BlockState supportState,
+                                          boolean hasMenuProvider) {
+        return supportState != null
+                && !supportState.isAir()
+                && !supportState.canBeReplaced()
+                && !supportState.hasBlockEntity()
+                && !hasMenuProvider
+                && !hasDirectUseInteraction(supportState.getBlock());
+    }
+
+    static boolean isUsableWebDestination(BlockState destinationState,
+                                          boolean unacknowledgedPrediction) {
+        return destinationState != null
+                && !unacknowledgedPrediction
+                && !destinationState.is(Blocks.COBWEB)
+                && destinationState.canBeReplaced();
+    }
+
+    static boolean placementCellAvoidsPlayer(BlockPos webPos, AABB playerBox) {
+        return webPos != null && isFinite(playerBox)
+                && !new AABB(webPos).intersects(playerBox);
+    }
+
+    private boolean isSafePlacementSupport(BlockPos supportPos,
+                                           BlockState supportState) {
+        if (!isSafePlacementSupport(supportState, false)
+                || this.minecraft.level == null || supportPos == null) {
+            return false;
+        }
+        try {
+            return isSafePlacementSupport(
+                    supportState,
+                    supportState.getMenuProvider(this.minecraft.level, supportPos) != null
+            );
+        } catch (RuntimeException ignored) {
+            // Custom support interaction lookup is not safe to guess through.
+            return false;
+        }
+    }
+
+    private static boolean hasDirectUseInteraction(Block block) {
+        // These 26.1.2 blocks can consume the empty-hand phase before BlockItem
+        // placement. Menu providers and every block entity are rejected above.
+        return block instanceof BellBlock
+                || block instanceof ButtonBlock
+                || block instanceof CakeBlock
+                || block instanceof CandleCakeBlock
+                || block instanceof ComposterBlock
+                || block instanceof DoorBlock
+                || block instanceof DragonEggBlock
+                || block instanceof FenceBlock
+                || block instanceof FenceGateBlock
+                || block instanceof FlowerPotBlock
+                || block instanceof LeverBlock
+                || block instanceof LightBlock
+                || block instanceof NoteBlock
+                || block instanceof RedStoneWireBlock
+                || block instanceof RepeaterBlock
+                || block instanceof RespawnAnchorBlock
+                || block instanceof TrapDoorBlock;
     }
 
     private static boolean matchesPlannedFace(BlockHitResult actualHit, BlockHitResult plannedHit) {
@@ -712,11 +1048,27 @@ public final class WebPlacementPlanner {
         return new Vec3(entity.getX(), entity.getBoundingBox().minY, entity.getZ());
     }
 
+    private static boolean isFinite(AABB box) {
+        return box != null
+                && Double.isFinite(box.minX)
+                && Double.isFinite(box.minY)
+                && Double.isFinite(box.minZ)
+                && Double.isFinite(box.maxX)
+                && Double.isFinite(box.maxY)
+                && Double.isFinite(box.maxZ);
+    }
+
     public record Plan(BlockPos webPos, BlockHitResult intendedHit, RotationMath.Rotation rotation) {
         public Plan {
             Objects.requireNonNull(webPos, "webPos");
             Objects.requireNonNull(intendedHit, "intendedHit");
             Objects.requireNonNull(rotation, "rotation");
         }
+    }
+
+    record CaptureAssessment(boolean captures, double quality, int delayTicks) {
+        private static final CaptureAssessment NONE = new CaptureAssessment(
+                false, 0.0D, Integer.MAX_VALUE
+        );
     }
 }

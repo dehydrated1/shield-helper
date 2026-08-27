@@ -26,9 +26,13 @@ public final class StochasticDelay {
      * Returns a Gaussian-distributed delay centered on {@code targetMs}
      * with sigma = targetMs * 0.06, clamped to [targetMs * 0.5, targetMs * 1.5].
      * <p>
-     * At targetMs=50 the output range is ~[25, 75]; at targetMs=200
-     * it's ~[100, 300]. Short delays get tighter variance because human
-     * reaction-time variance scales with the base delay.
+     * The clamp is a guard, not the working range: it sits at +/-8.3 sigma and
+     * is effectively never reached. The realized spread is +/-3 sigma, so
+     * targetMs=50 produces roughly [41, 59] and targetMs=200 roughly [164, 236].
+     * <p>
+     * Note that {@link #gaussianRange} delegates here whenever min == max, which
+     * is what every pre-v29 config migrates to, so those setups carry this
+     * narrow spread rather than a user-visible min/max range.
      */
     public static int gaussian(int targetMs) {
         if (targetMs <= 0) return 0;

@@ -51,7 +51,12 @@ final class AtomicFileWriter {
 
     static Path preserveBroken(Path target) throws IOException {
         Path broken = target.resolveSibling(target.getFileName() + ".broken");
-        return Files.move(target, broken, StandardCopyOption.REPLACE_EXISTING);
+        int suffix = 0;
+        while (Files.exists(broken)) {
+            suffix++;
+            broken = target.resolveSibling(target.getFileName() + ".broken." + suffix);
+        }
+        return Files.move(target, broken);
     }
 
     static Path temporaryPath(Path target) {

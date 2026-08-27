@@ -37,6 +37,10 @@ public final class ShieldHelperRuntime {
                 config.toggleKeyCode,
                 KEY_CATEGORY
         ));
+        // Queued movement packets are applied before Minecraft.tick begins. Sample
+        // their newest interpolation goals here so a strafe reversal is visible to
+        // the local player's pre-physics web action in this same tick.
+        ClientTickEvents.START_CLIENT_TICK.register(TargetMotionTracker::tick);
         ClientTickEvents.END_CLIENT_TICK.register(ShieldHelperRuntime::tick);
         ClientPlayConnectionEvents.JOIN.register((handler, sender, client) -> cancelPendingSequences());
         ClientPlayConnectionEvents.DISCONNECT.register((handler, client) -> cancelPendingSequences());
@@ -50,12 +54,35 @@ public final class ShieldHelperRuntime {
                 : toggleKeyMapping.getTranslatedKeyMessage();
     }
 
+    /**
+     * Pushes the configured toggle key onto the live key mapping. Rebinding
+     * normally happens in vanilla's controls screen, so the config value is only
+     * the registration default; a config reset must apply it explicitly or the
+     * previous binding stays active while the file claims otherwise.
+     */
+    public static void applyToggleKeyFromConfig(Minecraft client) {
+        if (toggleKeyMapping == null) {
+            return;
+        }
+
+        toggleKeyMapping.setKey(
+                InputConstants.Type.KEYSYM.getOrCreate(ShieldHelperConfig.get().toggleKeyCode)
+        );
+        KeyMapping.resetMapping();
+        if (client != null) {
+            client.options.save();
+        }
+    }
+
     public static void cancelPendingSequences() {
         triggerCooldownTicks = 0;
         ShieldSequenceController.cancelActive();
         VanillaWebInteraction.cancel();
         SilentRotation.clear();
         LatencyCompensation.reset();
+        TargetMotionTracker.reset();
+        PredictedSupportTracker.reset();
+        PlacementRotationTracker.reset();
     }
 
     public static void beforePlayerMovement(LocalPlayer player) {
