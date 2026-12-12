@@ -11,6 +11,112 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 final class ShieldHelperConfigTest {
     @Test
+    void manualHitPriorityDefaultsOnAndResetRestoresIt() {
+        ShieldHelperConfig config = new ShieldHelperConfig();
+        assertTrue(config.prioritizeManualHits);
+
+        config.prioritizeManualHits = false;
+        config.reset();
+        assertTrue(config.prioritizeManualHits);
+    }
+
+    @Test
+    void missingManualHitPriorityReceivesDefaultWithoutChangingExistingDelays() {
+        ShieldHelperConfig config = ShieldHelperConfig.deserialize(new StringReader("""
+                {"configVersion": 31, "firstAttackMinDelayMillis": 15, "firstAttackMaxDelayMillis": 35}
+                """));
+        config.migrate();
+        config.clamp();
+
+        assertTrue(config.prioritizeManualHits);
+        assertEquals(15, config.firstAttackMinDelayMillis);
+        assertEquals(35, config.firstAttackMaxDelayMillis);
+    }
+
+    @Test
+    void serializedManualHitPriorityPreservesExplicitChoices() {
+        for (boolean enabled : new boolean[]{false, true}) {
+            ShieldHelperConfig config = ShieldHelperConfig.deserialize(new StringReader("""
+                    {"configVersion": 31, "prioritizeManualHits": %s}
+                    """.formatted(enabled)));
+            config.migrate();
+            config.clamp();
+            assertEquals(enabled, config.prioritizeManualHits);
+        }
+    }
+
+    @Test
+    void sneakOnDisableDefaultsToSmartForNewExistingAndResetConfigs() {
+        ShieldHelperConfig config = new ShieldHelperConfig();
+        assertEquals(ShieldHelperConfig.SNEAK_DISABLE_SMART, config.sneakOnDisableMode);
+
+        ShieldHelperConfig existing = ShieldHelperConfig.deserialize(new StringReader("""
+                {"configVersion": 31, "stunning": true}
+                """));
+        existing.migrate();
+        existing.clamp();
+        assertEquals(ShieldHelperConfig.SNEAK_DISABLE_SMART, existing.sneakOnDisableMode);
+
+        config.sneakOnDisableMode = ShieldHelperConfig.SNEAK_DISABLE_OFF;
+        config.reset();
+        assertEquals(ShieldHelperConfig.SNEAK_DISABLE_SMART, config.sneakOnDisableMode);
+    }
+
+    @Test
+    void serializedSneakChoiceSurvivesMigrationAndDoesNotRequireDoubleClick() {
+        for (String mode : new String[]{ShieldHelperConfig.SNEAK_DISABLE_OFF,
+                ShieldHelperConfig.SNEAK_DISABLE_SMART, ShieldHelperConfig.SNEAK_DISABLE_ALWAYS}) {
+            ShieldHelperConfig config = ShieldHelperConfig.deserialize(new StringReader("""
+                    {"configVersion": 31, "sneakOnDisableMode": "%s", "stunning": false}
+                    """.formatted(mode)));
+            config.migrate();
+            config.clamp();
+
+            assertEquals(mode, config.sneakOnDisableMode);
+            assertFalse(config.stunning);
+            assertEquals(31, config.configVersion);
+        }
+    }
+
+    @Test
+    void legacySneakBooleanPreservesExplicitChoicesWhenModeIsAbsent() {
+        for (boolean enabled : new boolean[]{false, true}) {
+            ShieldHelperConfig config = ShieldHelperConfig.deserialize(new StringReader("""
+                    {"configVersion": 31, "sneakOnDisable": %s}
+                    """.formatted(enabled)));
+            config.migrate();
+            config.clamp();
+
+            assertEquals(enabled ? ShieldHelperConfig.SNEAK_DISABLE_ALWAYS
+                    : ShieldHelperConfig.SNEAK_DISABLE_OFF, config.sneakOnDisableMode);
+        }
+
+        ShieldHelperConfig explicitMode = ShieldHelperConfig.deserialize(new StringReader("""
+                {"configVersion": 31, "sneakOnDisableMode": "smart", "sneakOnDisable": false}
+                """));
+        explicitMode.clamp();
+        assertEquals(ShieldHelperConfig.SNEAK_DISABLE_SMART, explicitMode.sneakOnDisableMode);
+    }
+
+    @Test
+    void sneakModeCyclesOffSmartAlwaysAndNormalizesMalformedValues() {
+        ShieldHelperConfig config = new ShieldHelperConfig();
+        config.sneakOnDisableMode = ShieldHelperConfig.SNEAK_DISABLE_OFF;
+        config.cycleSneakOnDisableMode();
+        assertEquals(ShieldHelperConfig.SNEAK_DISABLE_SMART, config.sneakOnDisableMode);
+        config.cycleSneakOnDisableMode();
+        assertEquals(ShieldHelperConfig.SNEAK_DISABLE_ALWAYS, config.sneakOnDisableMode);
+        config.cycleSneakOnDisableMode();
+        assertEquals(ShieldHelperConfig.SNEAK_DISABLE_OFF, config.sneakOnDisableMode);
+
+        for (String value : new String[]{"invalid", null}) {
+            config.sneakOnDisableMode = value;
+            config.clamp();
+            assertEquals(ShieldHelperConfig.SNEAK_DISABLE_SMART, config.sneakOnDisableMode);
+        }
+    }
+
+    @Test
     void missingSerializedVersionRunsTheMigrationLadder() {
         ShieldHelperConfig config = ShieldHelperConfig.deserialize(new StringReader("""
                 {

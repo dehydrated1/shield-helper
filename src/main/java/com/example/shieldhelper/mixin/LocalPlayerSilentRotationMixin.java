@@ -19,6 +19,7 @@ public abstract class LocalPlayerSilentRotationMixin {
             target = "Lnet/minecraft/client/player/ClientInput;tick()V", shift = At.Shift.AFTER))
     private void shieldhelper$prepareWebMovement(CallbackInfo ci) {
         LocalPlayer player = (LocalPlayer) (Object) this;
+        ShieldSequenceController.prepareShieldDisableSneak(player);
         ShieldSequenceController.prepareFastStunMovement(player);
         VanillaWebInteraction.prepareMovement(player);
         if (!player.isPassenger()

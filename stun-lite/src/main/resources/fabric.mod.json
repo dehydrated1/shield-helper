@@ -1,0 +1,23 @@
+{
+  "schemaVersion": 1,
+  "id": "stun-lite",
+  "version": "${version}",
+  "name": "Stun Lite",
+  "icon": "assets/stun-lite/icon.png",
+  "description": "Minimal manual-click shield stun and hotbar restore, with a small settings screen and optional swap-back timing. No aim or webs.",
+  "authors": ["Shield Helper Contributors"],
+  "license": "MIT",
+  "environment": "client",
+  "entrypoints": {
+    "modmenu": ["com.example.stunlite.StunLiteModMenu"]
+  },
+  "mixins": ["stun-lite.mixins.json"],
+  "depends": {
+    "fabricloader": ">=0.19.3",
+    "minecraft": "~26.1.2",
+    "java": ">=25"
+  },
+  "suggests": {
+    "modmenu": ">=18.0.0"
+  }
+}

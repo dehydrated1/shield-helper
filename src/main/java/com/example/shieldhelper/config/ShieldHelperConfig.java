@@ -21,6 +21,9 @@ import java.util.Locale;
 
 public final class ShieldHelperConfig {
     public static final String SAFETY_TRUSTED_SERVERS = "trusted_servers";
+    public static final String SNEAK_DISABLE_OFF = "off";
+    public static final String SNEAK_DISABLE_SMART = "smart";
+    public static final String SNEAK_DISABLE_ALWAYS = "always";
     public static final String DOUBLE_WEB_OFF = "off";
     public static final String DOUBLE_WEB_SMART = "smart";
     public static final String DOUBLE_WEB_ALWAYS = "always";
@@ -30,7 +33,7 @@ public final class ShieldHelperConfig {
     public static final int DEFAULT_TOGGLE_KEY_CODE = 86;
     public static final String DEFAULT_TOGGLE_KEY_NAME = "key.keyboard.v";
     public static final double MIN_DISABLE_DISTANCE_BLOCKS = 2.0D;
-    public static final double MAX_DISABLE_DISTANCE_BLOCKS = 4.0D;
+    public static final double MAX_DISABLE_DISTANCE_BLOCKS = 5.0D;
     public static final double DEFAULT_DISABLE_DISTANCE_BLOCKS = 3.0D;
     public static final int MAX_DELAY_MILLIS = 250;
     public static final int MAX_STUN_DOUBLE_CLICK_DELAY_MILLIS = 50;
@@ -55,6 +58,7 @@ public final class ShieldHelperConfig {
 
     public int configVersion = CURRENT_CONFIG_VERSION;
     public boolean enabled = true;
+    public boolean prioritizeManualHits = true;
     public boolean hotkeyToggleEnabled = true;
     public boolean statusNotifications = false;
     public int toggleKeyCode = DEFAULT_TOGGLE_KEY_CODE;
@@ -62,6 +66,7 @@ public final class ShieldHelperConfig {
     public String serverSafetyMode = SAFETY_TRUSTED_SERVERS;
     public List<String> trustedServers = new ArrayList<>();
     public boolean switchBackAfterAttack = true;
+    public String sneakOnDisableMode = SNEAK_DISABLE_SMART;
     public boolean stunning = false;
     public boolean stunWeb = false;
     public String doubleStunWebMode = DOUBLE_WEB_OFF;
@@ -140,6 +145,17 @@ public final class ShieldHelperConfig {
             // otherwise label an unknown/legacy file as current and skip migration.
             loadedConfig.configVersion = 0;
         }
+        if (loadedConfig != null && root != null && root.isJsonObject()
+                && !root.getAsJsonObject().has("sneakOnDisableMode")) {
+            // Preserve an explicit choice from the original boolean setting, while
+            // configs that predate the feature receive the Smart default.
+            JsonElement legacySneak = root.getAsJsonObject().get("sneakOnDisable");
+            if (legacySneak != null && legacySneak.isJsonPrimitive()
+                    && legacySneak.getAsJsonPrimitive().isBoolean()) {
+                loadedConfig.sneakOnDisableMode = legacySneak.getAsBoolean()
+                        ? SNEAK_DISABLE_ALWAYS : SNEAK_DISABLE_OFF;
+            }
+        }
         return loadedConfig;
     }
 
@@ -161,6 +177,7 @@ public final class ShieldHelperConfig {
     public void reset() {
         configVersion = CURRENT_CONFIG_VERSION;
         enabled = true;
+        prioritizeManualHits = true;
         hotkeyToggleEnabled = true;
         statusNotifications = false;
         toggleKeyCode = DEFAULT_TOGGLE_KEY_CODE;
@@ -168,6 +185,7 @@ public final class ShieldHelperConfig {
         serverSafetyMode = SAFETY_TRUSTED_SERVERS;
         trustedServers = new ArrayList<>();
         switchBackAfterAttack = true;
+        sneakOnDisableMode = SNEAK_DISABLE_SMART;
         stunning = false;
         stunWeb = false;
         doubleStunWebMode = DOUBLE_WEB_OFF;
@@ -204,6 +222,17 @@ public final class ShieldHelperConfig {
     }
 
     public void normalize() {
+        clamp();
+    }
+
+    public void cycleSneakOnDisableMode() {
+        if (SNEAK_DISABLE_SMART.equals(sneakOnDisableMode)) {
+            sneakOnDisableMode = SNEAK_DISABLE_ALWAYS;
+        } else if (SNEAK_DISABLE_ALWAYS.equals(sneakOnDisableMode)) {
+            sneakOnDisableMode = SNEAK_DISABLE_OFF;
+        } else {
+            sneakOnDisableMode = SNEAK_DISABLE_SMART;
+        }
         clamp();
     }
 
@@ -492,6 +521,12 @@ public final class ShieldHelperConfig {
     }
 
     void clamp() {
+        if (!SNEAK_DISABLE_OFF.equals(sneakOnDisableMode)
+                && !SNEAK_DISABLE_SMART.equals(sneakOnDisableMode)
+                && !SNEAK_DISABLE_ALWAYS.equals(sneakOnDisableMode)) {
+            sneakOnDisableMode = SNEAK_DISABLE_SMART;
+        }
+
         if (!isSupportedToggleKey(toggleKeyCode)) {
             toggleKeyCode = DEFAULT_TOGGLE_KEY_CODE;
         }

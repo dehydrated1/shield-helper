@@ -119,6 +119,7 @@ public final class ShieldSequenceController {
     private final PostWebBlockPlanner postWebBlockPlanner;
 
     private State state = State.IDLE;
+    private PendingShieldClick pendingShieldClick;
     private long readyAtNanos;
     private long movementTick;
     private long readyAfterMovementTick;
@@ -127,6 +128,10 @@ public final class ShieldSequenceController {
     private boolean allowNextOuterAttackSwing;
     private boolean attackAwaitingMovementReset;
     private boolean firstAttackRunsInsideInterceptedClick;
+    private int lastAutomaticSlot = Inventory.NOT_FOUND_INDEX;
+    private long lastUseMovementTick = Long.MIN_VALUE;
+    private long priorityStunDeadlineNanos;
+    private boolean manualInputRestorePending;
     private AttackStage attackStage;
     private int attackSlot = Inventory.NOT_FOUND_INDEX;
     private RotationMath.Rotation attackSentRotation;
@@ -135,6 +140,7 @@ public final class ShieldSequenceController {
     private Vec3 lastPublishedEyePosition;
     private Input fastStunOriginalInput;
     private Vec2 fastStunOriginalMoveVector;
+    private boolean sneakOnDisableRequested;
     private float lastKnownServerYaw;
     private float lastKnownServerPitch;
     private boolean serverRotationKnown;
@@ -201,8 +207,32 @@ public final class ShieldSequenceController {
         if (this.syntheticAttack) {
             return false;
         }
+        if (ShieldHelperStunLiteBridge.isRequested()) {
+            // Stun Lite owns automation, but physical clicks remain vanilla
+            // while an earlier full-mod action finishes its safe cleanup.
+            return false;
+        }
 
         activate();
+        ShieldHelperConfig config = ShieldHelperConfig.get();
+        if (config.prioritizeManualHits && this.state != State.IDLE
+                && !interruptForManualInput(this.minecraft.player, false)) {
+            // A sent action still owns its movement. Drop this conflicting click
+            // instead of replaying it later or sending a reordered slot/action.
+            this.suppressNextOuterAttackSwing = true;
+            this.allowNextOuterAttackSwing = false;
+            return true;
+        }
+        if (this.state == State.WAITING_FOR_SHIELD
+                && (this.pendingShieldClick == null
+                || this.pendingShieldClick.player() != player
+                || this.pendingShieldClick.target() != attackedEntity
+                || !canContinuePendingShieldClick(System.nanoTime(), config))) {
+            // A new clicked target replaces the old intent; repeated clicks on
+            // the same target must not extend the original raise window. Expire
+            // stale intent before suppression so it cannot swallow a fresh click.
+            finishSequence();
+        }
         if (this.state != State.IDLE) {
             // Minecraft.startAttack swings even when its nested gameMode.attack
             // invocation is cancelled. Do not let a second user click inject a
@@ -212,7 +242,6 @@ public final class ShieldSequenceController {
             return true;
         }
 
-        ShieldHelperConfig config = ShieldHelperConfig.get();
         if (!canStart(player, attackedEntity, config)) {
             return false;
         }
@@ -229,11 +258,20 @@ public final class ShieldSequenceController {
             return false;
         }
         LivingEntity target = (LivingEntity) attackedEntity;
-        if (!canDisableTargetShield(
-                clientPlayer,
-                target,
-                clientPlayer.getInventory().getItem(axeSlot)
-        )) {
+        boolean waitingForShield = !isBlocking(target);
+        if (config.prioritizeManualHits && (waitingForShield
+                || !ManualHitPriority.canDisableImmediately(
+                clientPlayer.isUsingItem(),
+                config.superBlatantMode,
+                config.swapMaxDelayMillis, config.firstAttackMaxDelayMillis))) {
+            // Keep this exact original vanilla click rather than waiting for a
+            // shield raise, item-use release, or configured initial delay.
+            return false;
+        }
+        ItemStack axeStack = clientPlayer.getInventory().getItem(axeSlot);
+        if (!(waitingForShield
+                ? canDisableRaisingShield(clientPlayer, target, axeStack)
+                : canDisableTargetShield(clientPlayer, target, axeStack))) {
             return false;
         }
         if (!attackRayReachesTarget(
@@ -258,13 +296,37 @@ public final class ShieldSequenceController {
         }
 
         try {
+            if (waitingForShield) {
+                this.pendingShieldClick = new PendingShieldClick(
+                        clientPlayer, target, clientPlayer.getInventory().getSelectedSlot(),
+                        mainHandStack.copy(), target.getUsedItemHand(), target.getUseItem().copy(),
+                        new PendingShieldRaise(System.nanoTime(), this.movementTick,
+                                target.getTicksUsingItem())
+                );
+                // No swap, crouch, rotation, or attack until the shield can block.
+                this.serverRotationKnown = false;
+                this.previousPublishedEyePosition = null;
+                this.lastPublishedEyePosition = null;
+                this.state = State.WAITING_FOR_SHIELD;
+                this.allowNextOuterAttackSwing = false;
+                this.suppressNextOuterAttackSwing = true;
+                return true;
+            }
             startSequence(
                     clientPlayer,
                     target,
                     clientPlayer.getInventory().getSelectedSlot(),
                     mainHandStack.getItem(),
-                    config
+                    config,
+                    true
             );
+            if (config.prioritizeManualHits && !this.attackAwaitingMovementReset
+                    && !this.attackPacketSentThisAction
+                    && interruptForManualInput(clientPlayer, true)) {
+                // If validation failed after swapping, restore the original
+                // weapon before letting this same vanilla click proceed.
+                return false;
+            }
             // Inline aggressive mode sends the real attack from inside the
             // intercepted click, so the outer vanilla swing belongs to it. Every
             // deferred path must suppress that trigger-only swing and send the
@@ -281,7 +343,106 @@ public final class ShieldSequenceController {
         return true;
     }
 
+    private boolean interruptForManualInput(LocalPlayer player, boolean rollbackUnsentAttack) {
+        if (this.state == State.IDLE) {
+            return true;
+        }
+        if (this.state == State.WAITING_FOR_SHIELD) {
+            finishSequence();
+            return true;
+        }
+        if (player == null || player != this.sequencePlayer || !hasLiveAbortRestoreContext(player)) {
+            abortSequence();
+            return this.state == State.IDLE;
+        }
+        // A user's own hotbar change takes precedence over our stored restore.
+        boolean stillOwnsSlot = player.getInventory().getSelectedSlot() == this.lastAutomaticSlot;
+        boolean safeBoundary = ManualHitPriority.atSafeBoundary(
+                this.attackAwaitingMovementReset, this.inAfterMovementPacketPhase,
+                this.lastUseMovementTick, this.movementTick);
+        if (this.abortRestorePending || this.unexpectedMovementInvalidationPending) {
+            if (!stillOwnsSlot) {
+                this.restoreSlot = Inventory.NOT_FOUND_INDEX;
+            }
+            if (safeBoundary && transitionReady(false, System.nanoTime(), this.readyAtNanos,
+                    this.movementTick, this.readyAfterMovementTick)) {
+                executeRestore();
+            }
+            return this.state == State.IDLE;
+        }
+
+        int manualRestoreSlot = stillOwnsSlot
+                && (rollbackUnsentAttack || ShieldHelperConfig.get().switchBackAfterAttack)
+                && isItemInSlot(player, this.originalSlot, this.originalItem)
+                ? this.originalSlot : Inventory.NOT_FOUND_INDEX;
+        this.manualInputRestorePending = true;
+        this.movementInvalidationGeneration++;
+        VanillaWebInteraction.stop(this);
+        clearAttackAim();
+        this.webPlan = null;
+        this.webRotationReady = false;
+        this.doubleWebRequested = false;
+        this.postWebBlockRequested = false;
+        this.sneakOnDisableRequested = false;
+        if (!safeBoundary) {
+            this.abortRestorePending = true;
+            this.restoreSlot = manualRestoreSlot;
+            transitionAfterMovement(State.WAITING_TO_RESTORE, 0, System.nanoTime());
+            return false;
+        }
+        // The sticky web flag also guards cancellation paths; the sent-use tick
+        // proves whether an actual placement's movement has completed.
+        this.webUseAwaitingMovementReset = false;
+        if (Inventory.isHotbarSlot(manualRestoreSlot) && !selectSlot(player, manualRestoreSlot)) {
+            abortSequence();
+            return false;
+        }
+        finishSequence();
+        return true;
+    }
+
+    private boolean interactionExpired(long now) {
+        return InteractionDeadline.expired(this.state, now, this.readyAtNanos)
+                || ShieldHelperConfig.get().prioritizeManualHits
+                && isStunPending()
+                && now >= this.priorityStunDeadlineNanos;
+    }
+
+    private boolean isStunPending() {
+        return this.state == State.WAITING_TO_STUN
+                || this.state == State.WAITING_FOR_ATTACK_INPUT && this.attackStage == AttackStage.STUN;
+    }
+
+    private void finishExpiredInteractionBeforePhysics(long now) {
+        ShieldHelperConfig config = ShieldHelperConfig.get();
+        if (!config.prioritizeManualHits || !isStunPending()
+                || this.attackAwaitingMovementReset
+                || !ManualHitPriority.canPreserveWebAfterMissedStun(now, this.priorityStunDeadlineNanos)) {
+            abortSequence();
+            return;
+        }
+        // Missing the 50ms extra-click window must not replay that hit later, or
+        // suppress webbing altogether just because the next tick arrived late.
+        // The first hit's movement is complete; begin ordinary web preparation.
+        VanillaWebInteraction.stop(this);
+        clearAttackAim();
+        SilentRotation.stop(this);
+        LocalPlayer player = this.minecraft.player;
+        if (config.stunWeb && canContinueForWeb(player, this.target, config)) {
+            this.restoreSlot = getStunSlot(player, config);
+            this.webAttempt = 1;
+            if (beginStunWeb(player, config, now)) {
+                return;
+            }
+        }
+        restoreOrStop(config, now);
+    }
+
     public static boolean consumeSuppressedOuterAttackSwing(Minecraft client) {
+        if (ShieldHelperStunLiteBridge.isRequested()) {
+            // Never consume another mod's or the user's paired vanilla swing.
+            return false;
+        }
         ShieldSequenceController controller = activeController;
         if (controller == null || controller.minecraft != client
                 || !shouldSuppressOuterAttackSwing(
@@ -334,6 +495,11 @@ public final class ShieldSequenceController {
         try {
             controller.captureServerRotation(player);
             controller.attackAwaitingMovementReset = false;
+            if (ShieldHelperStunLiteBridge.isRequested()) {
+                // Movement still releases cleanup gates, but cannot arm a new
+                // stun, web, or barrier after the handoff request.
+                return;
+            }
             if (controller.state == State.WAITING_TO_STUN
                     && usesSilentAim(ShieldHelperConfig.get())) {
                 controller.armFastStunRotation();
@@ -359,7 +525,44 @@ public final class ShieldSequenceController {
         }
     }
 
+    public static void prepareShieldDisableSneak(LocalPlayer player) {
+        if (ShieldHelperStunLiteBridge.isRequested()) {
+            return;
+        }
+        ShieldSequenceController controller = activeController;
+        ShieldHelperConfig config = ShieldHelperConfig.get();
+        if (controller == null || !controller.sneakOnDisableRequested
+                || ShieldHelperConfig.SNEAK_DISABLE_OFF.equals(config.sneakOnDisableMode)
+                || player == null
+                || controller.sequencePlayer != player || player.input == null
+                || player.connection == null || !player.connection.hasClientLoaded()
+                || controller.abortRestorePending || controller.unexpectedMovementInvalidationPending
+                || !ShieldDisableSneak.isAttackPhase(
+                        controller.state, controller.attackAwaitingMovementReset)
+                || !controller.canContinue(player, controller.target, config)) {
+            return;
+        }
+
+        // This runs after the keyboard poll and before aim/movement correction.
+        // Both correction paths preserve shift, and vanilla owns pose, slowdown,
+        // and input publication. The next fresh poll releases only our override.
+        player.input.keyPresses = ShieldDisableSneak.apply(player.input.keyPresses, true);
+    }
+
+    private boolean isShieldDisableSneakReady(LocalPlayer player,
+                                              ShieldHelperConfig config) {
+        return ShieldDisableSneak.isReady(
+                this.sneakOnDisableRequested
+                        && !ShieldHelperConfig.SNEAK_DISABLE_OFF.equals(config.sneakOnDisableMode),
+                player != null && player.input != null ? player.input.keyPresses : null,
+                player != null ? player.getLastSentInput() : null
+        );
+    }
+
     public static void prepareFastStunMovement(LocalPlayer player) {
+        if (ShieldHelperStunLiteBridge.isRequested()) {
+            return;
+        }
         ShieldSequenceController controller = activeController;
         if (controller != null && controller.minecraft.player == player) {
             controller.prepareFastStunMovementInternal(player);
@@ -379,6 +582,10 @@ public final class ShieldSequenceController {
             return;
         }
         try {
+            if (ShieldHelperStunLiteBridge.isRequested()) {
+                yieldForStunLite();
+                return;
+            }
             long now = System.nanoTime();
             if (shouldRunUnexpectedMovementRestore(
                     controller.unexpectedMovementInvalidationPending,
@@ -420,6 +627,20 @@ public final class ShieldSequenceController {
                 return;
             }
             ShieldHelperConfig config = ShieldHelperConfig.get();
+            if (controller.interactionExpired(now)) {
+                controller.finishExpiredInteractionBeforePhysics(now);
+                return;
+            }
+            if (controller.state == State.WAITING_FOR_SHIELD) {
+                controller.advancePendingShieldClick(now, config);
+                if (controller.state == State.WAITING_FOR_SHIELD
+                        || controller.state == State.IDLE) {
+                    return;
+                }
+                // Promotion owns no outer Minecraft.startAttack swing. Continue
+                // through the ordinary pre-physics dispatch in this same tick.
+                now = System.nanoTime();
+            }
             if (controller.state == State.WAITING_TO_RELEASE_USE
                     && transitionReadyForUpcomingMovement(
                     false,
@@ -559,8 +780,56 @@ public final class ShieldSequenceController {
         }
     }
 
-    public static boolean blocksManualUse(Minecraft client) {
+    /** Called only from a pre-physics client-thread boundary by the owner bridge. */
+    public static boolean yieldForStunLite() {
         ShieldSequenceController controller = activeController;
+        if (controller == null) {
+            return !SilentRotation.active() && !VanillaWebInteraction.hasPendingInteraction();
+        }
+        if (!controller.interruptForManualInput(controller.minecraft.player, true)) {
+            return false;
+        }
+        // finishSequence deliberately leaves prepared movement ownership for
+        // LocalPlayer.tick RETURN. Do not clear or restore it from this poll.
+        return readyForStunLiteHandoff(
+                controller.state,
+                controller.abortRestorePending,
+                controller.unexpectedMovementInvalidationPending,
+                controller.attackAwaitingMovementReset,
+                controller.webUseAwaitingMovementReset,
+                controller.inAfterMovementPacketPhase,
+                controller.fastStunOriginalInput != null
+                        || controller.fastStunOriginalMoveVector != null,
+                SilentRotation.active(),
+                VanillaWebInteraction.hasPendingInteraction()
+        );
+    }
+
+    static boolean readyForStunLiteHandoff(State state,
+                                           boolean abortRestorePending,
+                                           boolean unexpectedMovementRestorePending,
+                                           boolean attackAwaitingMovement,
+                                           boolean webAwaitingMovement,
+                                           boolean afterMovement,
+                                           boolean preparedInput,
+                                           boolean silentRotation,
+                                           boolean pendingInteraction) {
+        return state == State.IDLE
+                && !abortRestorePending && !unexpectedMovementRestorePending
+                && !attackAwaitingMovement && !webAwaitingMovement && !afterMovement
+                && !preparedInput && !silentRotation && !pendingInteraction;
+    }
+
+    public static boolean blocksManualUse(Minecraft client) {
+        if (ShieldHelperStunLiteBridge.isRequested()) {
+            return false;
+        }
+        ShieldSequenceController controller = activeController;
+        if (controller != null && controller.minecraft == client
+                && ShieldHelperConfig.get().prioritizeManualHits
+                && controller.state != State.IDLE) {
+            return !controller.interruptForManualInput(client.player, false);
+        }
         return controller != null
                 && controller.minecraft == client
                 && controller.state != State.IDLE;
@@ -661,6 +930,7 @@ public final class ShieldSequenceController {
             return;
         }
         controller.webPacketSentThisAction = true;
+        controller.lastUseMovementTick = controller.movementTick;
         controller.webPacketSequenceThisAction = sequence;
     }
 
@@ -775,6 +1045,12 @@ public final class ShieldSequenceController {
             return;
         }
 
+        if (ShieldHelperStunLiteBridge.isRequested()) {
+            // Pre-physics owner polling performs cleanup; this post-physics
+            // dispatcher must not start actions or restore a slot here.
+            return;
+        }
+
         try {
             ShieldHelperConfig config = ShieldHelperConfig.get();
             LocalPlayer player = this.minecraft.player;
@@ -784,6 +1060,17 @@ public final class ShieldSequenceController {
             }
 
             long now = System.nanoTime();
+            if (interactionExpired(now)) {
+                abortSequence();
+                return;
+            }
+            if (this.state == State.WAITING_FOR_SHIELD) {
+                if (!canContinuePendingShieldClick(now, config)) {
+                    finishSequence();
+                }
+                // Only HEAD may promote this click, before input and physics.
+                return;
+            }
             if (this.state == State.WAITING_TO_BEGIN_WEB_AFTER_MOVEMENT) {
                 // A pre-physics stun hit remains here until its movement/input
                 // phase has carried the vanilla attack slowdown. The post-send
@@ -872,10 +1159,77 @@ public final class ShieldSequenceController {
         }
     }
 
+    private boolean canContinuePendingShieldClick(long now, ShieldHelperConfig config) {
+        PendingShieldClick click = this.pendingShieldClick;
+        if (click == null || click.player() != this.minecraft.player
+                || !canStart(click.player(), click.target(), config)
+                || click.player().getInventory().getSelectedSlot() != click.originalSlot()
+                || !ItemStack.isSameItemSameComponents(
+                click.originalStack(), click.player().getMainHandItem())
+                || hasMovementAffectingMainHandModifiers(click.player().getMainHandItem())
+                || !isUsingShield(click.target())
+                || click.target().getUsedItemHand() != click.shieldHand()
+                || !ItemStack.isSameItemSameComponents(click.shieldStack(), click.target().getUseItem())
+                || !click.timing().canContinue(now, this.movementTick,
+                click.target().getTicksUsingItem())) {
+            return false;
+        }
+        int axeSlot = findItem(click.player(), false);
+        if (!Inventory.isHotbarSlot(axeSlot)
+                || !canDisableRaisingShield(click.player(), click.target(),
+                click.player().getInventory().getItem(axeSlot))) {
+            return false;
+        }
+        RotationMath.Rotation rotation = usesSilentAim(config)
+                ? RotationMath.toTarget(click.player().getEyePosition(),
+                click.target().getBoundingBox().getCenter())
+                : new RotationMath.Rotation(click.player().getYRot(), click.player().getXRot());
+        return attackRayReachesTarget(click.player(), click.player().getEyePosition(),
+                click.target().getBoundingBox(), rotation, attackReach(click.player(), config));
+    }
+
+    private void advancePendingShieldClick(long now, ShieldHelperConfig config) {
+        if (!canContinuePendingShieldClick(now, config)) {
+            finishSequence();
+            return;
+        }
+        PendingShieldClick click = this.pendingShieldClick;
+        if (!isBlocking(click.target())) {
+            return;
+        }
+        if (!canDisableTargetShieldInSlot(click.player(), click.target(),
+                findItem(click.player(), false))) {
+            finishSequence();
+            return;
+        }
+        this.pendingShieldClick = null;
+        startSequence(click.player(), click.target(), click.originalSlot(),
+                click.originalStack().getItem(), config, false);
+    }
+
     private void startSequence(LocalPlayer player, LivingEntity target, int originalSlot,
-                               Item originalItem, ShieldHelperConfig config) {
+                               Item originalItem, ShieldHelperConfig config,
+                               boolean interceptedClick) {
         this.sequencePlayer = player;
         this.target = target;
+        // Decide once for the accepted disable, before any inline first hit.
+        // Holding this through both attacks avoids a threshold crossing adding
+        // a new sneak handshake or changing eye height between the two clicks.
+        this.sneakOnDisableRequested = ShieldDisableSneak.shouldSneak(
+                config.sneakOnDisableMode,
+                player.onGround() && !player.isInWater() && !player.isInLava()
+                        && !player.isSwimming() && !player.isFallFlying()
+                        && !player.getAbilities().flying,
+                ShieldDisableSneak.horizontalDistanceToHitbox(
+                        player.position(), target.getBoundingBox())
+        );
+        if (config.prioritizeManualHits && !isShieldDisableSneakReady(player, config)) {
+            // Optional crouch preparation must not capture the original hit.
+            this.sneakOnDisableRequested = false;
+        }
+        this.lastAutomaticSlot = Inventory.NOT_FOUND_INDEX;
+        this.lastUseMovementTick = Long.MIN_VALUE;
+        this.priorityStunDeadlineNanos = 0L;
         this.originalSlot = originalSlot;
         this.originalItem = originalItem;
         captureAttackTickStartRange(player);
@@ -897,18 +1251,21 @@ public final class ShieldSequenceController {
         this.attackSlot = Inventory.NOT_FOUND_INDEX;
         this.attackSentRotation = null;
         this.attackRotationReady = false;
-        this.previousPublishedEyePosition = null;
-        this.lastPublishedEyePosition = null;
         this.fastStunOriginalInput = null;
         this.fastStunOriginalMoveVector = null;
         // The controller is dormant between sequences, so its cached rotation
         // can be older than vanilla's most recently published look. Every handled
         // click already resolved this target from the current camera; seed the new
         // sequence from that target-valid look and publish it on the next movement.
-        this.lastKnownServerYaw = player.getYRot();
-        this.lastKnownServerPitch = player.getXRot();
-        this.lastPublishedEyePosition = player.getEyePosition();
-        this.serverRotationKnown = true;
+        if (interceptedClick) {
+            this.previousPublishedEyePosition = null;
+            this.lastKnownServerYaw = player.getYRot();
+            this.lastKnownServerPitch = player.getXRot();
+            this.lastPublishedEyePosition = player.getEyePosition();
+            this.serverRotationKnown = true;
+        }
+        // Buffered clicks instead keep the actual movement snapshots collected
+        // while waiting; today's camera is not proof of a published server look.
         this.doubleWebRequested = config.stunWeb && config.isDoubleStunWebEnabled();
         this.smartDoubleWebRequested = this.doubleWebRequested && config.isSmartDoubleWeb();
         this.postWebBlockRequested = this.doubleWebRequested && config.isPostWebBlockEnabled();
@@ -962,7 +1319,9 @@ public final class ShieldSequenceController {
                     delayRange(config, config.swapMinDelayMillis, config.swapMaxDelayMillis),
                     now
             );
-            if (usesImmediateFirstAttack(config.blatantMode, config.superBlatantMode)) {
+            if (interceptedClick
+                    && (config.prioritizeManualHits
+                    || usesImmediateFirstAttack(config.blatantMode, config.superBlatantMode))) {
                 // The intercepted click runs before the player's movement send in the
                 // normal client loop. Let zero-delay aggressive modes dispatch the
                 // first hit here instead of losing it to a later strict aim check.
@@ -984,6 +1343,7 @@ public final class ShieldSequenceController {
     private void advanceReady(long now) {
         int transitions = 0;
         while (this.state != State.IDLE && this.state != State.WAITING_FOR_ATTACK_INPUT
+                && this.state != State.WAITING_FOR_SHIELD
                 && this.state != State.WAITING_TO_RELEASE_USE
                 && this.state != State.WAITING_TO_STUN
                 && !isPlacementInputState(this.state)
@@ -1011,7 +1371,7 @@ public final class ShieldSequenceController {
                 case WAITING_TO_RESTORE -> executeRestore();
                 // WAITING_TO_RELEASE_USE is dispatched pre-physics from
                 // beforePlayerTick and is excluded by the loop guard above.
-                case IDLE, WAITING_TO_RELEASE_USE, WAITING_FOR_ATTACK_INPUT,
+                case IDLE, WAITING_FOR_SHIELD, WAITING_TO_RELEASE_USE, WAITING_FOR_ATTACK_INPUT,
                       WAITING_FOR_WEB_INPUT,
                       WAITING_TO_BEGIN_WEB_AFTER_MOVEMENT,
                       WAITING_FOR_SECOND_WEB_AFTER_MOVEMENT,
@@ -1118,7 +1478,8 @@ public final class ShieldSequenceController {
             return;
         }
 
-        if (usesImmediateFirstAttack(config.blatantMode, config.superBlatantMode)) {
+        if (this.firstAttackRunsInsideInterceptedClick
+                || usesImmediateFirstAttack(config.blatantMode, config.superBlatantMode)) {
             // The intercepted vanilla call already resolved an entity under the
             // crosshair. Aggressive modes prioritize making that axe hit happen now;
             // staging it through another aim handshake can swallow the click when
@@ -1139,7 +1500,11 @@ public final class ShieldSequenceController {
                     publishedRotation,
                     attackReach(player, config)
             );
-            if (!canSendImmediateFirstAttack(interceptedInline, publishedRayReady)) {
+            if (!isShieldDisableSneakReady(player, config)
+                    || !canSendImmediateFirstAttack(interceptedInline, publishedRayReady)) {
+                // Auto-sneak needs one ordinary input publication before hitting.
+                // Stage the aim during that same tick; entering the pending state
+                // also prevents advanceReady from retrying this step inline.
                 // Once the original click has been deferred, range alone is not
                 // enough: Grim evaluates the entity id against the published ray.
                 // Stage a normal sensitivity-quantized aim rather than blind-hit.
@@ -1213,6 +1578,10 @@ public final class ShieldSequenceController {
     }
 
     private void executeStunAttack(long now) {
+        if (interactionExpired(now)) {
+            abortSequence();
+            return;
+        }
         ShieldHelperConfig config = ShieldHelperConfig.get();
         LocalPlayer player = this.minecraft.player;
         captureAttackTickStartRange(player);
@@ -1234,7 +1603,8 @@ public final class ShieldSequenceController {
         double reach = attackReach(player, config);
         boolean silentAim = usesSilentAim(config);
 
-        boolean fastRotationReady = this.serverRotationKnown
+        boolean fastRotationReady = isShieldDisableSneakReady(player, config)
+                && this.serverRotationKnown
                 && this.lastPublishedEyePosition != null
                 && attackRayReachesTarget(
                 player,
@@ -1278,6 +1648,9 @@ public final class ShieldSequenceController {
 
     private boolean beginAimedAttack(LocalPlayer player, ShieldHelperConfig config,
                                      AttackStage stage, int selectedSlot, long now) {
+        if (config.prioritizeManualHits && stage == AttackStage.FIRST) {
+            return false;
+        }
         if (!canContinue(player, this.target, config)
                 || !Inventory.isHotbarSlot(selectedSlot)
                 || player.getInventory().getSelectedSlot() != selectedSlot
@@ -1290,6 +1663,9 @@ public final class ShieldSequenceController {
         this.attackSentRotation = null;
         this.attackRotationReady = false;
         transition(State.WAITING_FOR_ATTACK_INPUT, ATTACK_INPUT_TIMEOUT_MILLIS, now);
+        if (config.prioritizeManualHits && stage == AttackStage.STUN) {
+            this.readyAtNanos = Math.min(this.readyAtNanos, this.priorityStunDeadlineNanos);
+        }
         boolean queued = VanillaWebInteraction.begin(
                 this.minecraft,
                 player,
@@ -1308,7 +1684,8 @@ public final class ShieldSequenceController {
 
     private boolean prepareAimedAttack(LocalPlayer player, LivingEntity target,
                                        ShieldHelperConfig config) {
-        if (this.state != State.WAITING_FOR_ATTACK_INPUT
+        if (interactionExpired(System.nanoTime())
+                || this.state != State.WAITING_FOR_ATTACK_INPUT
                 || this.attackStage == null
                 || !canContinue(player, target, config)
                 || player != this.minecraft.player
@@ -1401,10 +1778,12 @@ public final class ShieldSequenceController {
 
     private boolean isAimedAttackSynchronized(LocalPlayer player, LivingEntity target,
                                               ShieldHelperConfig config) {
-        if (this.state != State.WAITING_FOR_ATTACK_INPUT
+        if (interactionExpired(System.nanoTime())
+                || this.state != State.WAITING_FOR_ATTACK_INPUT
                 || this.attackStage == null || !this.attackRotationReady
                 || this.attackSentRotation == null
                 || this.lastPublishedEyePosition == null
+                || !isShieldDisableSneakReady(player, config)
                 || player != this.minecraft.player
                 || !canContinue(player, target, config)
                 || player.getInventory().getSelectedSlot() != this.attackSlot
@@ -1488,6 +1867,7 @@ public final class ShieldSequenceController {
         if (completedStage == AttackStage.FIRST) {
             ShieldHelperRuntime.triggerCooldownTicks = Math.max(0, config.attackCooldownTicks);
             if (config.stunning) {
+                this.priorityStunDeadlineNanos = deadline(now, ManualHitPriority.STUN_WINDOW_MILLIS);
                 transitionAfterMovement(
                         State.WAITING_TO_STUN,
                         stunDoubleClickDelay(config),
@@ -1535,6 +1915,10 @@ public final class ShieldSequenceController {
         }
         ShieldHelperConfig config = ShieldHelperConfig.get();
         long now = System.nanoTime();
+        if (interactionExpired(now)) {
+            abortSequence();
+            return;
+        }
         if (canContinueForWeb(player, this.target, config)
                 && (beginStunWeb(player, config, now)
                 || scheduleSecondWeb(player, config, now, null))) {
@@ -1774,7 +2158,7 @@ public final class ShieldSequenceController {
         this.webUseAwaitingMovementReset = false;
         ShieldHelperConfig config = ShieldHelperConfig.get();
         long now = System.nanoTime();
-        if (!canContinueForWeb(player, this.target, config)) {
+        if (interactionExpired(now) || !canContinueForWeb(player, this.target, config)) {
             abortSequence();
             return;
         }
@@ -1887,6 +2271,10 @@ public final class ShieldSequenceController {
         SilentRotation.stop(this);
         ShieldHelperConfig config = ShieldHelperConfig.get();
         long now = System.nanoTime();
+        if (interactionExpired(now)) {
+            abortSequence();
+            return;
+        }
         if (!canContinueForWeb(player, this.target, config)
                 || !primePostWebBlock(player, config)) {
             finishAfterPostWebBlock(config, now, 1);
@@ -1999,7 +2387,7 @@ public final class ShieldSequenceController {
     private boolean isPostWebBlockSynchronized(LocalPlayer player, LivingEntity target,
                                                 ShieldHelperConfig config) {
         LocalPlayer currentPlayer = this.minecraft.player;
-        return this.webRotationReady
+        return !interactionExpired(System.nanoTime()) && this.webRotationReady
                 && this.state == State.WAITING_FOR_POST_WEB_BLOCK_INPUT
                 && this.webPlan != null && currentPlayer == player
                 && canContinueForWeb(currentPlayer, target, config)
@@ -2144,6 +2532,9 @@ public final class ShieldSequenceController {
 
     private boolean preparePlacementRotation(LocalPlayer currentPlayer,
                                                ShieldHelperConfig config) {
+        if (interactionExpired(System.nanoTime())) {
+            return false;
+        }
         if (!refreshPlacementRotationForUpcomingMovement(currentPlayer, config)) {
             return false;
         }
@@ -2331,7 +2722,8 @@ public final class ShieldSequenceController {
     private boolean isVanillaWebSynchronized(LocalPlayer player, LivingEntity target,
                                              ShieldHelperConfig config) {
         LocalPlayer currentPlayer = this.minecraft.player;
-        if (!this.webRotationReady || this.state != State.WAITING_FOR_WEB_INPUT
+        if (interactionExpired(System.nanoTime())
+                || !this.webRotationReady || this.state != State.WAITING_FOR_WEB_INPUT
                 || this.webPlan == null || currentPlayer != player
                 || !canContinueForWeb(currentPlayer, target, config)
                 || !isCobwebInSlot(currentPlayer, this.webSlot)
@@ -2857,6 +3249,11 @@ public final class ShieldSequenceController {
     }
 
     private InteractionResult performBlockPlacement(LocalPlayer player, BlockHitResult hitResult) {
+        if (interactionExpired(System.nanoTime())) {
+            this.movementInvalidationGeneration++;
+            abortSequence();
+            return InteractionResult.PASS;
+        }
         return this.gameMode.useItemOn(player, InteractionHand.MAIN_HAND, hitResult);
     }
 
@@ -2882,6 +3279,12 @@ public final class ShieldSequenceController {
 
     private void executeRestore() {
         LocalPlayer player = this.minecraft.player;
+        if (this.manualInputRestorePending && player != null
+                && (player.getInventory().getSelectedSlot() != this.lastAutomaticSlot
+                || !isItemInSlot(player, this.restoreSlot, this.originalItem))) {
+            // A scroll/change made during deferred cleanup is newer user intent.
+            this.restoreSlot = Inventory.NOT_FOUND_INDEX;
+        }
         this.unexpectedMovementInvalidationPending = false;
         this.webUseAwaitingMovementReset = false;
         if (player != null && Inventory.isHotbarSlot(this.restoreSlot)) {
@@ -3181,6 +3584,9 @@ public final class ShieldSequenceController {
     }
 
     private int webInputTimeoutMillis() {
+        if (ShieldHelperConfig.get().prioritizeManualHits) {
+            return ManualHitPriority.WEB_RETRY_MILLIS;
+        }
         return Math.max(WEB_INPUT_TIMEOUT_MILLIS, this.latencyProfile.timeoutMillis());
     }
 
@@ -3375,14 +3781,15 @@ public final class ShieldSequenceController {
     }
 
     private boolean canStart(Player player, Entity attackedEntity, ShieldHelperConfig config) {
-        if (!hasBaseContext(this.minecraft.player, config)
+        if (ShieldHelperStunLiteBridge.isRequested()
+                || !hasBaseContext(this.minecraft.player, config)
                 || (!usesSilentAim(config) && ShieldHelperRuntime.triggerCooldownTicks > 0)
                 || this.gameMode.isDestroying()
                 || player != this.minecraft.player
                 || !(player instanceof LocalPlayer localPlayer)
                 || localPlayer.isPassenger()
                 || !(attackedEntity instanceof Player livingTarget)
-                || !isBlocking(livingTarget)
+                || (!isBlocking(livingTarget) && !isUsingShield(livingTarget))
                 || !canAttackTarget(localPlayer, livingTarget, config)) {
             return false;
         }
@@ -3424,6 +3831,21 @@ public final class ShieldSequenceController {
 
     private static boolean canDisableTargetShield(LocalPlayer attacker, LivingEntity target,
                                                    ItemStack axeStack) {
+        // All attack dispatch paths require vanilla's active blocking stack,
+        // never just the observed intention to raise a shield.
+        return canDisableShieldStack(attacker, target, axeStack,
+                target == null ? null : target.getItemBlockingWith());
+    }
+
+    private static boolean canDisableRaisingShield(LocalPlayer attacker, LivingEntity target,
+                                                   ItemStack axeStack) {
+        // Prospective eligibility is only used to buffer/revalidate a click.
+        return isUsingShield(target)
+                && canDisableShieldStack(attacker, target, axeStack, target.getUseItem());
+    }
+
+    private static boolean canDisableShieldStack(LocalPlayer attacker, LivingEntity target,
+                                                 ItemStack axeStack, ItemStack blockingStack) {
         if (attacker == null || attacker.isSpectator()
                 || !(target instanceof Player targetPlayer)
                 || axeStack == null || axeStack.isEmpty() || !axeStack.is(ItemTags.AXES)
@@ -3435,7 +3857,6 @@ public final class ShieldSequenceController {
         }
 
         Weapon weapon = axeStack.get(DataComponents.WEAPON);
-        ItemStack blockingStack = targetPlayer.getItemBlockingWith();
         BlocksAttacks blocksAttacks = blockingStack == null
                 ? null
                 : blockingStack.get(DataComponents.BLOCKS_ATTACKS);
@@ -3581,6 +4002,11 @@ public final class ShieldSequenceController {
 
         int axeSlot = findItem(player, false);
         return Inventory.isHotbarSlot(axeSlot) ? axeSlot : Inventory.NOT_FOUND_INDEX;
+    }
+
+    private static boolean isUsingShield(LivingEntity entity) {
+        return entity != null && entity.isUsingItem() && entity.getUseItem().is(Items.SHIELD)
+                && entity.getUseItem().get(DataComponents.BLOCKS_ATTACKS) != null;
     }
 
     private static boolean isBlocking(LivingEntity entity) {
@@ -4029,6 +4455,7 @@ public final class ShieldSequenceController {
             return false;
         }
         if (player.getInventory().getSelectedSlot() == slot) {
+            this.lastAutomaticSlot = slot;
             return true;
         }
 
@@ -4039,8 +4466,12 @@ public final class ShieldSequenceController {
                 return false;
             }
             this.ensureHasSentCarriedItem.run();
-            return actionContinuationAllowed(generation)
+            boolean selected = actionContinuationAllowed(generation)
                     && player.getInventory().getSelectedSlot() == slot;
+            if (selected) {
+                this.lastAutomaticSlot = slot;
+            }
+            return selected;
         } catch (RuntimeException exception) {
             ShieldHelperMod.LOGGER.warn("Shield Helper failed to switch hotbar slot.", exception);
             return false;
@@ -4048,6 +4479,10 @@ public final class ShieldSequenceController {
     }
 
     private boolean attack(LocalPlayer player, Entity attackedEntity) {
+        if (interactionExpired(System.nanoTime())) {
+            abortSequence();
+            return false;
+        }
         // Send exactly one entity attack. Queueing another attack-key click can
         // make vanilla start digging the visible block in this same tick.
         this.attackAwaitingMovementReset = true;
@@ -4140,6 +4575,11 @@ public final class ShieldSequenceController {
     }
 
     private void abortSequence() {
+        if (this.state == State.WAITING_FOR_SHIELD) {
+            // No action/slot change was made while observing the raise.
+            finishSequence();
+            return;
+        }
         LocalPlayer currentPlayer = this.minecraft.player;
         if (this.unexpectedMovementInvalidationPending) {
             if (activeController == this
@@ -4226,6 +4666,12 @@ public final class ShieldSequenceController {
             SilentRotation.stop(this);
         }
         this.state = State.IDLE;
+        this.pendingShieldClick = null;
+        this.lastAutomaticSlot = Inventory.NOT_FOUND_INDEX;
+        this.lastUseMovementTick = Long.MIN_VALUE;
+        this.priorityStunDeadlineNanos = 0L;
+        this.manualInputRestorePending = false;
+        this.sneakOnDisableRequested = false;
         this.readyAtNanos = 0L;
         this.readyAfterMovementTick = 0L;
         this.sequencePlayer = null;
@@ -4285,8 +4731,14 @@ public final class ShieldSequenceController {
         this.webSlotReadyAfterMovementTick = 0L;
     }
 
+    private record PendingShieldClick(LocalPlayer player, LivingEntity target, int originalSlot,
+                                      ItemStack originalStack, InteractionHand shieldHand,
+                                      ItemStack shieldStack, PendingShieldRaise timing) {
+    }
+
     enum State {
         IDLE,
+        WAITING_FOR_SHIELD,
         WAITING_TO_RELEASE_USE,
         WAITING_TO_SWAP,
         WAITING_TO_ATTACK,

@@ -7,10 +7,37 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 final class ShieldHelperConfigScreenTest {
+    @Test
+    void manualHitPriorityIsAvailableOnControlsPageWithoutModeRestrictions() throws IOException {
+        String code = configScreenSource();
+        String controls = method(code, "private void addControlControls(int x, int y)",
+                "private void addDelayControls(int x, int y)");
+
+        assertTrue(controls.contains("prioritizeManualHitsButton = addRenderableWidget"));
+        assertTrue(controls.contains("config.prioritizeManualHits = !config.prioritizeManualHits;"));
+        assertTrue(controls.contains("shield-helper.config.prioritize_manual_hits.tooltip"));
+        assertFalse(code.contains("prioritizeManualHitsButton.active ="));
+        assertTrue(code.contains("prioritizeManualHitsButton = null;"));
+        assertTrue(code.contains("prioritizeManualHitsButton.setMessage(prioritizeManualHitsText());"));
+    }
+
+    @Test
+    void allNineGeneralRowsFitBetweenTitleAndDoneAtMinimumGuiHeight() {
+        int tabY = ShieldHelperConfigScreen.tabYForHeight(240);
+        int titleY = tabY - 20;
+        int lastControlBottom = tabY + 18 + 4 + 9 * 18;
+
+        assertTrue(titleY >= 0);
+        assertTrue(titleY + 9 < tabY);
+        assertTrue(lastControlBottom <= 240 - 28 - 4);
+        assertEquals(40, ShieldHelperConfigScreen.tabYForHeight(300));
+    }
+
     @Test
     void stunningButtonAvailabilityFollowsSuperBlatantMode() {
         assertFalse(ShieldHelperConfigScreen.stunningButtonActive(true));

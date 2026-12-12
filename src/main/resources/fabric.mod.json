@@ -3,6 +3,7 @@
   "id": "shield-helper",
   "version": "${version}",
   "name": "Shield Helper",
+  "icon": "assets/shield-helper/icon.png",
   "description": "Client-side shield interaction helper with configurable safety controls.",
   "authors": ["Shield Helper Contributors"],
   "contact": {},
@@ -17,6 +18,9 @@
     ],
     "modmenu": [
       "com.example.shieldhelper.client.ShieldHelperModMenu"
+    ],
+    "stun-lite:attack-owner-v1": [
+      "com.example.shieldhelper.client.ShieldHelperStunLiteBridge"
     ]
   },
   "mixins": [

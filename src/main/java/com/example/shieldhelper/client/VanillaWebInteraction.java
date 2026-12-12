@@ -194,6 +194,10 @@ public final class VanillaWebInteraction {
         return current != null && current.holder == holder && current.actionReady;
     }
 
+    public static boolean hasPendingInteraction() {
+        return pending != null;
+    }
+
     public static void cancel() {
         Pending current = pending;
         if (current != null) {

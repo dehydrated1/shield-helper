@@ -8,6 +8,7 @@ import net.minecraft.client.input.MouseButtonEvent;
 import net.minecraft.client.gui.GuiGraphicsExtractor;
 import net.minecraft.client.gui.components.AbstractSliderButton;
 import net.minecraft.client.gui.components.Button;
+import net.minecraft.client.gui.components.Tooltip;
 import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.client.gui.screens.options.controls.ControlsScreen;
 import net.minecraft.network.chat.Component;
@@ -25,10 +26,11 @@ public final class ShieldHelperConfigScreen extends Screen {
     private static final int PAGE_DELAYS = 2;
     private static final int PAGE_LATENCY = 3;
     private static final int CONTROL_WIDTH = 220;
-    // Rows are 18px (not 20) so the General page's maximum of 8 option rows plus the tab row and
-    // the Done/Reset row all fit above the 240px minimum GUI-scaled height without overlapping.
+    // Keep the full-width controls readable; tabYForHeight makes room for all nine General rows
+    // at the 240px minimum GUI-scaled height without overlapping Done/Reset.
     private static final int CONTROL_HEIGHT = 18;
     private static final int CONTROL_SPACING = 18;
+    private static final int MAX_OPTION_ROWS = 9;
 
     private final Screen parent;
     private final ShieldHelperConfig config;
@@ -41,6 +43,7 @@ public final class ShieldHelperConfigScreen extends Screen {
     private Button latencyPageButton;
 
     private Button enabledButton;
+    private Button prioritizeManualHitsButton;
     private Button hotkeyToggleButton;
     private Button statusNotificationsButton;
     private Button toggleKeyButton;
@@ -51,6 +54,7 @@ public final class ShieldHelperConfigScreen extends Screen {
     private Button trustedServerButton;
 
     private Button switchBackButton;
+    private Button sneakOnDisableButton;
     private Button stunningButton;
     private Button stunWebButton;
     private Button doubleStunWebButton;
@@ -81,7 +85,7 @@ public final class ShieldHelperConfigScreen extends Screen {
         clearWidgetReferences();
 
         int x = (this.width - CONTROL_WIDTH) / 2;
-        int tabY = 40;
+        int tabY = tabYForHeight(this.height);
         int tabWidth = (CONTROL_WIDTH - 18) / 4;
 
         generalPageButton = addRenderableWidget(Button.builder(generalPageText(), button -> {
@@ -119,15 +123,25 @@ public final class ShieldHelperConfigScreen extends Screen {
         addRenderableWidget(Button.builder(Component.translatable("gui.done"), button -> this.onClose())
                 .bounds(x, bottomY, CONTROL_WIDTH / 2 - 2, CONTROL_HEIGHT).build());
 
-        addRenderableWidget(Button.builder(Component.translatable("shield-helper.config.reset"), button -> {
-            config.reset();
-            ShieldHelperConfig.save();
-            // The toggle key lives on the vanilla key mapping, not in this
-            // config, so resetting the stored code alone would leave the old
-            // binding active while the label and file both claim the default.
-            ShieldHelperRuntime.applyToggleKeyFromConfig(this.minecraft);
+        addRenderableWidget(Button.builder(Component.translatable("shield-helper.config.reset"),
+                button -> openResetConfirmation())
+                .bounds(x + CONTROL_WIDTH / 2 + 2, bottomY, CONTROL_WIDTH / 2 - 2, CONTROL_HEIGHT).build());
+    }
+
+    private void openResetConfirmation() {
+        if (this.minecraft == null) {
+            return;
+        }
+        this.minecraft.setScreen(new ResetConfirmationScreen(confirmed -> {
+            if (confirmed) {
+                this.config.reset();
+                ShieldHelperConfig.save();
+                // Reset the live vanilla binding as well as the stored code.
+                ShieldHelperRuntime.applyToggleKeyFromConfig(this.minecraft);
+            }
+            this.minecraft.setScreen(this);
             buildWidgets();
-        }).bounds(x + CONTROL_WIDTH / 2 + 2, bottomY, CONTROL_WIDTH / 2 - 2, CONTROL_HEIGHT).build());
+        }));
     }
 
     private void clearWidgetReferences() {
@@ -136,6 +150,7 @@ public final class ShieldHelperConfigScreen extends Screen {
         delaysPageButton = null;
         latencyPageButton = null;
         enabledButton = null;
+        prioritizeManualHitsButton = null;
         hotkeyToggleButton = null;
         statusNotificationsButton = null;
         toggleKeyButton = null;
@@ -145,6 +160,7 @@ public final class ShieldHelperConfigScreen extends Screen {
         safetyStatusButton = null;
         trustedServerButton = null;
         switchBackButton = null;
+        sneakOnDisableButton = null;
         stunningButton = null;
         stunWebButton = null;
         doubleStunWebButton = null;
@@ -166,6 +182,15 @@ public final class ShieldHelperConfigScreen extends Screen {
             ShieldHelperConfig.save();
             updateButtonLabels();
         }).bounds(x, y + CONTROL_SPACING * offset, CONTROL_WIDTH, CONTROL_HEIGHT).build());
+        offset++;
+
+        sneakOnDisableButton = addRenderableWidget(Button.builder(sneakOnDisableText(), button -> {
+            config.cycleSneakOnDisableMode();
+            ShieldHelperConfig.save();
+            updateButtonLabels();
+        }).bounds(x, y + CONTROL_SPACING * offset, CONTROL_WIDTH, CONTROL_HEIGHT)
+                .tooltip(Tooltip.create(Component.translatable("shield-helper.config.sneak_on_disable.tooltip")))
+                .build());
         offset++;
 
         stunningButton = addRenderableWidget(Button.builder(stunningText(), button -> {
@@ -231,6 +256,15 @@ public final class ShieldHelperConfigScreen extends Screen {
             ShieldHelperConfig.save();
             updateButtonLabels();
         }).bounds(x, y + CONTROL_SPACING * offset, CONTROL_WIDTH, CONTROL_HEIGHT).build());
+        offset++;
+
+        prioritizeManualHitsButton = addRenderableWidget(Button.builder(prioritizeManualHitsText(), button -> {
+            config.prioritizeManualHits = !config.prioritizeManualHits;
+            ShieldHelperConfig.save();
+            updateButtonLabels();
+        }).bounds(x, y + CONTROL_SPACING * offset, CONTROL_WIDTH, CONTROL_HEIGHT)
+                .tooltip(Tooltip.create(Component.translatable("shield-helper.config.prioritize_manual_hits.tooltip")))
+                .build());
         offset++;
 
         superBlatantModeButton = addRenderableWidget(Button.builder(superBlatantModeText(), button -> {
@@ -456,6 +490,9 @@ public final class ShieldHelperConfigScreen extends Screen {
         if (enabledButton != null) {
             enabledButton.setMessage(enabledText());
         }
+        if (prioritizeManualHitsButton != null) {
+            prioritizeManualHitsButton.setMessage(prioritizeManualHitsText());
+        }
         if (hotkeyToggleButton != null) {
             hotkeyToggleButton.setMessage(hotkeyToggleText());
         }
@@ -480,6 +517,9 @@ public final class ShieldHelperConfigScreen extends Screen {
         }
         if (switchBackButton != null) {
             switchBackButton.setMessage(switchBackText());
+        }
+        if (sneakOnDisableButton != null) {
+            sneakOnDisableButton.setMessage(sneakOnDisableText());
         }
         if (stunningButton != null) {
             stunningButton.setMessage(stunningText());
@@ -545,6 +585,10 @@ public final class ShieldHelperConfigScreen extends Screen {
         return Component.translatable("shield-helper.config.macro", stateText(config.enabled));
     }
 
+    private Component prioritizeManualHitsText() {
+        return Component.translatable("shield-helper.config.prioritize_manual_hits", stateText(config.prioritizeManualHits));
+    }
+
     private Component hotkeyToggleText() {
         return Component.translatable("shield-helper.config.hotkey_toggle", stateText(config.hotkeyToggleEnabled));
     }
@@ -596,6 +640,11 @@ public final class ShieldHelperConfigScreen extends Screen {
 
     private Component switchBackText() {
         return Component.translatable("shield-helper.config.switch_back", stateText(config.switchBackAfterAttack));
+    }
+
+    private Component sneakOnDisableText() {
+        return Component.translatable("shield-helper.config.sneak_on_disable",
+                Component.translatable("shield-helper.config.sneak_on_disable." + config.sneakOnDisableMode));
     }
 
     private Component stunningText() {
@@ -713,13 +762,20 @@ public final class ShieldHelperConfigScreen extends Screen {
         return focused != null && !children.contains(focused);
     }
 
+    static int tabYForHeight(int screenHeight) {
+        int bottomY = screenHeight - 28;
+        int optionHeight = MAX_OPTION_ROWS * CONTROL_SPACING;
+        return Math.min(40, bottomY - 4 - optionHeight - CONTROL_SPACING - 4);
+    }
+
     @Override
     public void extractRenderState(GuiGraphicsExtractor extractor, int mouseX, int mouseY, float partialTick) {
         // 26.1 replaced the immediate-mode GuiGraphics render pass with a render-state extractor.
         // The screen background is drawn by extractRenderStateWithTooltipAndSubtitles, so this only
         // needs to add the title on top of the widgets that super extracts.
         super.extractRenderState(extractor, mouseX, mouseY, partialTick);
-        extractor.centeredText(this.font, this.title, this.width / 2, 20, 0xFFFFFF);
+        extractor.centeredText(this.font, this.title, this.width / 2,
+                tabYForHeight(this.height) - 20, 0xFFFFFF);
     }
 
     private static final class DelaySliderButton extends AbstractSliderButton {

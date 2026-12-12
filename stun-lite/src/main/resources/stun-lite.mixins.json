@@ -1,0 +1,15 @@
+{
+  "required": true,
+  "package": "com.example.stunlite.mixin",
+  "compatibilityLevel": "JAVA_25",
+  "client": [
+    "GameModeAccessor",
+    "KeyMappingAccessor",
+    "OptionsKeyMixin",
+    "StunAttackMixin",
+    "StunDebugHudMixin"
+  ],
+  "injectors": {
+    "defaultRequire": 1
+  }
+}
